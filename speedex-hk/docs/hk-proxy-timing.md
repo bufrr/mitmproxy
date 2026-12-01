@@ -385,7 +385,7 @@ diag.orderReqUnbound）；实证链无对应 manifest 槽/容量已满 → unbou
 | `POST /mark/close` | `{runId}` 关窗——此后流量不再归集，腿冻结，迟到帧/迟到 receipt 回写一律丢弃 |
 | `GET /timeline/<runId>` | 拉取关联结果（§5）；`?full=1` 完整 hash（loopback 证据恢复专用） |
 | `GET /health` | `{ok, marks, legs, seenReq, at, diag, addonVersion, instanceId, pythonVersion, mitmproxyVersion, captureIdentity}`（r10 起带 captureIdentity——当批实际 allow_hosts 模式集 + 来源 + 控制面端口，与 timeline 同源，§5）；`diag` 全局计数含 `orderReqNoWindow` / `orderReqDuplicate` / `orderReqUnbound` 与 r8 新增 `wsFrameNoLegMatch` / `wsFrameAnchorConflict` / `wsFrameLegConflict` / `wsFrameRejected` / `wsFrameDupNoFormal` / `anchorConflict` / `anchorAmbiguous`，及 r9 新增 `wsFrameAnchorVeto`（帧只命中被否决腿/归并目标被否决）/ `orderDupReopened`（dup 判定被推翻后重开——multi-order-suspect）；接管自旧实例时另带 `takeover={fromInstanceId, droppedRuns, runIds, at}`；**热重载分裂/bind 失败 → 503 如实报错**（旧控制面+新采集面 = mark 更新旧 Store、采集为零，不再吞掉假装 200） |
-| `GET /egress` | `{ok, egress:{ip, label, isp, countryCode}}`（ip-api.com，10min 缓存）——vantage 推导源与隧道身份核验兜底 |
+| `GET /egress` | `{ok, egress:{ip, label, isp, countryCode}}`（ip-api.com，10min 缓存；v10.40 起 load 后台线程每 300s 续期、失败 30s 重试，超 10min 未续上 → vantage `unknown-proxy`）——vantage 推导源与隧道身份核验兜底 |
 | `GET /latency` | `{ok, latency:{gmgn, okx, padre, binance, fomo, at, vantage}}`（60s SWR 缓存）。探针口径与 EU `platform-ws-latency.mjs` 同律（R20）：okx/padre `ws-ping`（先握手再单计 ping RTT）、binance `http-ping`（同一 keep-alive 连接预热+3 热样本中位，ms=rtt/2）、gmgn `https-warm`（同款 keep-alive 预热+第 2 次热请求整 RTT 不减半）、fomo `ws-challenge`（冷连全链路不减半）。失败一律 null。UI `remoteLatencyText` 逐项标注 method——**RTT 探针不是交易观测** |
 
 **隧道身份核验（R17，EU client `openTunnel`）**：本地转发端口走端口注册表

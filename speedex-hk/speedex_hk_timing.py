@@ -390,7 +390,12 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # socket<N>.axiom.trade (socket8 through a Singapore egress: the page received its user-tx frames, the addon tunnelled
 # it undecrypted → no Axiom success on every chain). Host match + allow_hosts widened to the socket form; frame
 # parsing, rooms, correlation and adoption unchanged.
-ADDON_VERSION = "2026.11.27-axiom-socket-host-v10.39"
+# v10.40 (2026-12-01): the egress refresh ran every _EGRESS_TTL_S (= the cache TTL), so the cache sat expired for the
+# fetch time + scheduling slack each cycle, and a failed ip-api lookup left it expired for a whole period; a timeline
+# pulled then read vantage 'unknown-proxy' and EU dropped the batch's push timing (hk-clock-unverified, 3 of ~230
+# November batches). The background refresh now forces a lookup every TTL/2 and retries every 30 s after a failure.
+# The read path is unchanged: only a cache younger than the TTL yields a vantage; empty/expired → 'unknown-proxy'.
+ADDON_VERSION = "2026.12.01-vantage-refresh-v10.40"
 # 实例身份——启动时间+pid+短随机；热重载后新旧模块实例 id 不同
 INSTANCE_ID = f"{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
@@ -3769,12 +3774,28 @@ def get_latency():
 
 _EGRESS_CACHE = {"at": 0, "data": None}
 _EGRESS_TTL_S = 600
+# v10.40: background refresh period well inside the TTL (a success always lands before the entry expires) and a
+# short, bounded retry after a failed lookup (2/min, far below ip-api's free-tier limit).
+_EGRESS_REFRESH_S = _EGRESS_TTL_S / 2
+_EGRESS_RETRY_S = 30
+
+
+def _egress_now():
+    """egress 缓存时钟（测试可替换，不动全局 time.monotonic）。"""
+    return time.monotonic()
 
 
 def get_egress():
-    now = time.monotonic()
-    if _EGRESS_CACHE["data"] and now - _EGRESS_CACHE["at"] < _EGRESS_TTL_S:
+    if _EGRESS_CACHE["data"] and _egress_now() - _EGRESS_CACHE["at"] < _EGRESS_TTL_S:
         return _EGRESS_CACHE["data"]
+    _refresh_egress()
+    return _EGRESS_CACHE["data"]
+
+
+def _refresh_egress():
+    """无条件查一次 ip-api；status=success 才写 data/at（at 取查询开始时刻，偏保守）。
+    返回是否成功——失败不清旧缓存，读侧按 TTL 自然过期。"""
+    now = _egress_now()
     try:
         req = urllib.request.Request(
             "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,isp,query",
@@ -3794,9 +3815,10 @@ def get_egress():
                 "countryCode": j.get("countryCode"),  # vantage 推导源
             }
             _EGRESS_CACHE["at"] = now
+            return True
     except Exception:
         pass
-    return _EGRESS_CACHE["data"]
+    return False
 
 
 def _vantage(fetch=False):
@@ -3807,7 +3829,7 @@ def _vantage(fetch=False):
     if fetch:
         eg = get_egress()
     elif (
-        _EGRESS_CACHE["data"] and time.monotonic() - _EGRESS_CACHE["at"] < _EGRESS_TTL_S
+        _EGRESS_CACHE["data"] and _egress_now() - _EGRESS_CACHE["at"] < _EGRESS_TTL_S
     ):
         eg = _EGRESS_CACHE["data"]
     cc = (eg or {}).get("countryCode")
@@ -7321,6 +7343,17 @@ def _ws_raw_relay_host(flow):
 _EGRESS_REFRESH_EPOCH = 0
 
 
+def _egress_refresh_loop(epoch, sleep=time.sleep):
+    """后台 egress 续期（load 起线程）：成功后 _EGRESS_REFRESH_S（TTL/2）再查，失败后
+    _EGRESS_RETRY_S 重试直到成功；每次醒来先核 epoch，热重载换代即退出。"""
+    while _EGRESS_REFRESH_EPOCH == epoch:
+        try:
+            ok = _refresh_egress()
+        except Exception:
+            ok = False
+        sleep(_EGRESS_REFRESH_S if ok else _EGRESS_RETRY_S)
+
+
 class SpeedexHkTiming:
     """mitmproxy addon hooks。"""
 
@@ -7329,21 +7362,14 @@ class SpeedexHkTiming:
     def load(self, loader):
         # v10.1（2026-09-19 c9tar 实证）：进程/热重载后 egress 缓存为空 → timeline
         # vantage 落 'unknown-proxy'，EU canonical 推送全批被 hk-clock-unverified 抑制。
-        # 加载即起后台刷新线程：即时一次 + 每 TTL 续期（失败只保留旧缓存，不阻断）。
+        # 加载即起后台刷新线程：即时一次 + 每 TTL/2 续期、失败 30s 重试（v10.40；原每 TTL
+        # 一次 → 每轮过期空窗 + 失败后整轮过期，timeline 落 unknown-proxy）。读侧不放宽。
         # epoch 守卫——addon 热重载会再起一代线程，旧代发现 epoch 漂移即退出。
         global _EGRESS_REFRESH_EPOCH
         _EGRESS_REFRESH_EPOCH += 1
-        epoch = _EGRESS_REFRESH_EPOCH
-
-        def _refresh_loop():
-            while _EGRESS_REFRESH_EPOCH == epoch:
-                try:
-                    _vantage(fetch=True)
-                except Exception:
-                    pass
-                time.sleep(_EGRESS_TTL_S)
-
-        threading.Thread(target=_refresh_loop, daemon=True).start()
+        threading.Thread(
+            target=_egress_refresh_loop, args=(_EGRESS_REFRESH_EPOCH,), daemon=True
+        ).start()
 
     def request(self, flow):
         SpeedexHkTiming.seen_req += 1

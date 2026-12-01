@@ -434,6 +434,27 @@ Axiom client-socket host per egress (owner 2026-11-27: "fix the repo first … a
 - **Tests**: `test_socket_form_host_is_the_same_client_socket` (socket8 adopted as success, look-alikes not); install
   test allow/deny sets and overlay string.
 
+## 2026.12.01-vantage-refresh-v10.40
+
+Egress vantage refresh inside the cache TTL (proven 2026-11-30 from production artifacts).
+
+- **Cause**: the timeline `vantage` reads `_EGRESS_CACHE` only while it is younger than `_EGRESS_TTL_S` (600 s), else
+  `unknown-proxy`, and EU then drops the whole batch's push timing (`hk-clock-unverified`). The background refresh
+  started in `load()` slept exactly 600 s between lookups, so the cache sat expired for the lookup time + scheduling
+  slack every cycle, and a failed ip-api lookup (timeout / 429 / non-success) left it expired for a whole period.
+  (`get_egress()` returns a fresh cache without fetching, so merely shortening that sleep would not have helped.) Same process (HK-old, egress Singapore unchanged) labelled
+  `sg-proxy` at 18:08:59Z but `unknown-proxy` at 14:11:49Z and 22:08:43Z; 3 of ~230 November batches.
+- **Change**: `_refresh_egress()` always queries ip-api (writes `data`/`at` only on `status=success`, `at` = lookup
+  start) and returns success; `get_egress()` calls it only when the cache is empty/expired (`/egress`, `/latency`
+  unchanged). `_egress_refresh_loop` (thread from `load()`): lookup at load, then every `_EGRESS_REFRESH_S` = TTL/2
+  (300 s) after a success, `_EGRESS_RETRY_S` = 30 s after a failure until one succeeds; epoch guard unchanged.
+- **Unchanged**: the read path (`_vantage(fetch=False)`, timeline pulls never fetch): only a cache younger than the
+  TTL gives a vantage; empty cache (fresh process / reload before the first lookup, the c9tar case) or a cache older
+  than the TTL → `unknown-proxy`. Nothing hardcoded; no new logging.
+- **Tests**: `TestV1040EgressRefreshInsideTtl` (fake clock + injected sleep + stubbed urlopen: fetch every TTL/2,
+  short retry and recovery, `sg-proxy` across the old 600 s boundary, persistent failure still expires to
+  `unknown-proxy`, empty cache and timeline path never fetch); the load test now checks the forced lookup.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

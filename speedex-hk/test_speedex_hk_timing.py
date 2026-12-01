@@ -2585,6 +2585,136 @@ class TestR21R29TimelineIdentity(unittest.TestCase):
             A._EGRESS_CACHE["at"] = 0
 
 
+class TestV1040EgressRefreshInsideTtl(unittest.TestCase):
+    """v10.40：后台续期必须在缓存 TTL 内落地（2026-11-30 同进程 SG 出口不变却两次
+    unknown-proxy——旧循环每 TTL 一次、失败后整轮过期）。假时钟 + 注入 sleep + urlopen 桩，
+    不发网、不真睡、不改全局 time。"""
+
+    SG = {
+        "status": "success",
+        "query": "203.0.113.9",
+        "country": "Singapore",
+        "countryCode": "SG",
+        "regionName": "Central",
+        "city": "Singapore",
+        "isp": "doc-test-net",
+    }
+
+    def setUp(self):
+        self.clock = [1000.0]
+        self.fetches = []  # 每次 urlopen 的假时钟时刻
+        self.outcomes = []  # 依次消费：True=success / "fail"=status 非 success / 其它=抛超时
+        self.sleeps = []
+        test = self
+
+        class R:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps(self.body).encode()
+
+        def fake_urlopen(*a, **k):
+            test.fetches.append(test.clock[0])
+            outcome = test.outcomes.pop(0) if test.outcomes else True
+            if outcome is True:
+                return R(test.SG)
+            if outcome == "fail":
+                return R({"status": "fail", "message": "quota"})
+            raise OSError("timeout")
+
+        for p in (
+            patch.object(A, "_egress_now", lambda: self.clock[0]),
+            patch.object(A.urllib.request, "urlopen", fake_urlopen),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        saved = (dict(A._EGRESS_CACHE), A._EGRESS_REFRESH_EPOCH)
+        A._EGRESS_CACHE["data"] = None
+        A._EGRESS_CACHE["at"] = 0
+
+        def restore():
+            A._EGRESS_CACHE.clear()
+            A._EGRESS_CACHE.update(saved[0])
+            A._EGRESS_REFRESH_EPOCH = saved[1]
+
+        self.addCleanup(restore)
+        self.vantage_at = {}  # sleep 途中按假时钟采样的 timeline vantage
+
+    def run_loop(self, sleeps, probe=()):
+        """跑 refresh 循环直到 sleeps 次 sleep；每次 sleep 推进假时钟，并在途中探 vantage。"""
+        A._EGRESS_REFRESH_EPOCH += 1
+        epoch = A._EGRESS_REFRESH_EPOCH
+        test = self
+
+        def fake_sleep(seconds):
+            start = test.clock[0]
+            test.sleeps.append(seconds)
+            for t in probe:
+                if start <= t < start + seconds:
+                    test.clock[0] = t
+                    test.vantage_at[t] = A._vantage()
+            test.clock[0] = start + seconds
+            if len(test.sleeps) >= sleeps:
+                A._EGRESS_REFRESH_EPOCH += 1  # 换代 → 循环退出
+
+        A._egress_refresh_loop(epoch, sleep=fake_sleep)
+
+    def test_success_schedules_next_refresh_before_expiry(self):
+        self.run_loop(3)
+        self.assertEqual(self.sleeps, [A._EGRESS_REFRESH_S] * 3)
+        self.assertLess(A._EGRESS_REFRESH_S, A._EGRESS_TTL_S, "续期周期必须短于 TTL")
+        self.assertEqual(self.fetches, [1000.0, 1300.0, 1600.0], "每 TTL/2 真实发网（不被新鲜缓存短路）")
+        self.assertEqual(A._EGRESS_CACHE["at"], 1600.0)
+
+    def test_vantage_fresh_across_old_cycle_boundary(self):
+        # 旧缺口：t0+600..t0+600+取数耗时 缓存已过期。新周期下边界前后 vantage 都由新鲜缓存推导。
+        probe = (1000.0, 1299.0, 1599.0, 1600.0, 1601.0, 1899.0, 2199.0)
+        self.run_loop(4, probe=probe)
+        self.assertEqual(self.vantage_at, {t: "sg-proxy" for t in probe})
+
+    def test_failure_retries_short_and_recovers(self):
+        self.outcomes = [True, "timeout", "fail", True]
+        self.run_loop(4, probe=(1599.0, 1650.0))
+        self.assertEqual(
+            self.sleeps,
+            [A._EGRESS_REFRESH_S, A._EGRESS_RETRY_S, A._EGRESS_RETRY_S, A._EGRESS_REFRESH_S],
+        )
+        self.assertEqual(self.fetches, [1000.0, 1300.0, 1330.0, 1360.0])
+        self.assertEqual(A._EGRESS_CACHE["at"], 1360.0, "恢复后 at 前移")
+        self.assertGreater(A._EGRESS_RETRY_S, 0, "无忙等")
+        self.assertEqual(self.vantage_at, {1599.0: "sg-proxy", 1650.0: "sg-proxy"})
+
+    def test_persistent_failure_still_expires_to_unknown(self):
+        self.outcomes = [True] + ["timeout"] * 30
+        probe = (1599.0, 1600.0, 1700.0)
+        self.run_loop(25, probe=probe)
+        self.assertTrue(all(s == A._EGRESS_RETRY_S for s in self.sleeps[1:]))
+        self.assertEqual(
+            self.vantage_at,
+            {1599.0: "sg-proxy", 1600.0: "unknown-proxy", 1700.0: "unknown-proxy"},
+            "读侧不放宽：超过 TTL 不沿用旧值",
+        )
+
+    def test_empty_cache_unknown_and_timeline_never_fetches(self):
+        def boom(*a, **k):
+            raise AssertionError("timeline 不得为 vantage 发网")
+
+        with patch.object(A, "_refresh_egress", boom), patch.object(A, "get_egress", boom):
+            self.assertEqual(A._vantage(), "unknown-proxy", "空缓存（c9tar）→ unknown-proxy")
+            self.assertEqual(A._collection_identity()["vantage"], "unknown-proxy")
+            A._EGRESS_CACHE["data"] = {"countryCode": "SG"}
+            A._EGRESS_CACHE["at"] = self.clock[0]
+            self.assertEqual(A._collection_identity()["vantage"], "sg-proxy")
+        self.assertEqual(self.fetches, [])
+
+
 # ── R22：fomo 预览腿 anchorRole + attempted 口径 + 单窗预算 ──
 
 
@@ -7046,7 +7176,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.11.27-axiom-socket-host-v10.39")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.01-vantage-refresh-v10.40")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -8555,8 +8685,10 @@ class TestChainChannelArrivals(unittest.TestCase):
         """v10.1：load 钩子即时温 egress 缓存（c9tar unknown-proxy 事故防回归）。"""
         calls = []
         from unittest.mock import patch
-        p = patch.object(A, "_vantage", lambda fetch=False: calls.append(fetch) or "hk-proxy")
+        p = patch.object(A, "_refresh_egress", lambda: calls.append("fetch") or True)
         p.start(); self.addCleanup(p.stop)
+        # 测试结束即让后台线程换代退出，补丁撤销后不得真实发网
+        self.addCleanup(lambda: setattr(A, "_EGRESS_REFRESH_EPOCH", A._EGRESS_REFRESH_EPOCH + 1))
         epoch_before = A._EGRESS_REFRESH_EPOCH
         A.addons[0].load(None)
         self.assertEqual(A._EGRESS_REFRESH_EPOCH, epoch_before + 1, "每代热重载递增 epoch（旧线程让位）")
@@ -8564,7 +8696,7 @@ class TestChainChannelArrivals(unittest.TestCase):
             if calls:
                 break
             time.sleep(0.02)
-        self.assertEqual(calls[:1], [True], "load 即时温一次 egress 缓存（fetch=True）")
+        self.assertEqual(calls[:1], ["fetch"], "load 即时温一次 egress 缓存（强制查询）")
 
     def test_solana_fullnode_signature_notification(self):
         sig_bytes = bytes((i * 7 + 3) & 0xFF for i in range(64))
@@ -11440,7 +11572,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.11.27-axiom-socket-host-v10.39")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.01-vantage-refresh-v10.40")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -11950,7 +12082,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.11.27-axiom-socket-host-v10.39")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.01-vantage-refresh-v10.40")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
