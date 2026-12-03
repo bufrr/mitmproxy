@@ -455,6 +455,84 @@ Egress vantage refresh inside the cache TTL (proven 2026-11-30 from production a
   short retry and recovery, `sg-proxy` across the old 600 s boundary, persistent failure still expires to
   `unknown-proxy`, empty cache and timeline path never fetch); the load test now checks the forced lookup.
 
+## 2026.12.03-axiom-evm-replacement-v10.41
+
+Axiom BSC sells: bind the order leg to its proven same-nonce replacement (verified 2026-12-02 on production
+artifacts). Every other platform, Axiom buys, Axiom Robinhood and Axiom Solana are unchanged.
+
+- **Cause**: since 2026-12-02 every Axiom BSC **sell** goes like this. The page signs type-2 tx X (nonce N) and POSTs it
+  to `/wo/batched-bnb-send-tx`, so the addon opens the order leg keyed (56, X). Axiom's backend then lands a different tx
+  Y with the same sender, nonce N and router `to`; X never lands. The `bnb-v2|user-tx` frame reports Y (side `sell`),
+  finds no leg for (56, Y) and counts `axiomUserTxNoLeg`; the leg ends `incomplete: "receipt poll timeout"`.
+- **Sender recovery (lazy)**: pure-Python secp256k1 public-key recovery next to the pure keccak
+  (`_evm_recover_sender`, `_rlp_encode`, Jacobian `_secp_mul`; ~4 ms per recovery on the EU host; the test signer
+  uses the same curve helpers). `_axiom_evm_tx_facts` also returns `to` and the unsigned fields + yParity/r/s. A new
+  **order** leg on chainId 56 (`AXIOM_EVM_REPLACEMENT_CHAIN_IDS`) keeps only `_axiomEvmTo` and that material as the
+  private in-memory field `_axiomEvmRecover`. **Nothing is recovered and no thread starts at the send** (the
+  synchronized click, when other platforms take their HK anchors). The material is dropped when the leg binds, when
+  the window freezes (close / TTL / superseded by a new mark) and when the run is pruned; `timeline()` never copies
+  it. The sender is recovered only by a replacement resolver, after a successful lookup, from
+  keccak(0x02 ‖ rlp([chainId, nonce, tip, maxFee, gas, to, value, data, accessList])), and is compared, never kept.
+- **Frame wallet**: `_axiom_user_tx_item` returns `(reason, key, side, wallet)` and `_axiom_user_tx_frame` entries are
+  `(key, side, wallet)`. wallet is content[5] lowercased for EVM, None for Solana, and None when one (chainId, hash)
+  carries two different wallets in a frame. It is compared in memory only, never stored; exact-hash adoption still
+  ignores it.
+- **Trigger**: an EVM entry that adopted nothing because no leg matched its hash (not ambiguous/ineligible), on chainId
+  56 with side `sell`, records a pending entry (chainId, Y) in the newest open run. The entry freezes the FIRST frame's
+  hook time, frame sha and host. One resolver starts off the hook. Repeats dedupe while pending or bound
+  (`axiomEvmReplacementDedup`). A failed lookup re-arms on a later frame and keeps the first frame's time. At most 8
+  resolvers run per run (`axiomEvmReplacementCapped`).
+- **Proof**: `eth_getTransactionByHash(Y)` on the BSC receipt RPC list (`_receipt_rpcs(CHAINS["bsc"])`, `_jsonrpc`),
+  5 tries ~0.8 s apart, rotating endpoints, 2 s timeout each. It requires hash == Y, type 0x2, chainId 56, a non-null
+  blockNumber, `from` and `nonce`. Otherwise it counts `axiomEvmReplacementLookup.<rpc-error|not-found|hash-mismatch|shape>`.
+- **Pick, recover, bind.** Each failed gate counts `axiomEvmReplacement<Reason>` and binds nothing.
+  1. `Store.axiom_evm_replacement_candidates` (under the lock): the run is still open (`WindowClosed`); the frame
+     wallet equals Y.from (`WalletMismatch`); the candidates are open-run Axiom legs with `anchorRole` order,
+     `orderRequestSource` `axiom-evm-send`, recovery material, the same chainId and nonce as Y and a signed `to`
+     equal to Y.to, that are not dup, vetoed or closed and have no success, no receipt and no earlier replacement.
+     None → `NoLeg`; more than `AXIOM_EVM_REPLACEMENT_RECOVER_MAX` = 4 → `Ambiguous` (nothing recovered). The
+     candidates' material is copied out.
+  2. The resolver recovers each candidate's sender outside the lock (normally exactly one).
+  3. `Store.bind_axiom_evm_replacement` (under the lock) re-checks every gate of step 1, since state may have changed.
+     A candidate that was not part of the recovery → `Ambiguous`. Exactly one candidate's recovered sender must equal
+     Y.from (= the frame wallet): several → `Ambiguous`; none → `SenderUnproven` if a recovery returned None, else
+     `NoLeg`. The frozen frame time must be at/after its send (`BeforeSend`) and inside its run window
+     (`WindowClosed`).
+
+  On bind (`axiomEvmReplacementBound`):
+  - `txHash` becomes Y. `_axiomEvmKey` stays (56, X), so a later fanout of X still folds; `_anchor` is unchanged.
+    The recovery material is dropped.
+  - The private `_axiomEvmReplacementKey` (56, Y) is also matched by the user-tx matcher, so later Y frames count
+    `axiomUserTxRepeat`.
+  - Success is adopted from the frozen frame through the same helper as exact-hash adoption, with
+    `correlation:"user-tx-room+same-nonce-replacement"`.
+  - The receipt poll switches to Y and its deadline becomes at least now + 30 s. The switch is checked every poll
+    round and atomically at the poller's deadline (`_receipt_poll_finish`). A poller that already timed out is
+    restarted on Y. Receipt identity then pins Y.
+- **Timeline** (bound legs only; `schemaVersion` unchanged):
+  - `txHash` = Y.
+  - `evidence.axiomEvmReplacement = {version:1, signedTxHash:X, txHash:Y, chainId:56, nonce:N,
+    correlation:"same-chain+same-sender+same-nonce+same-to"}`. Hashes are formatted like `txHash` (full with `full=1`,
+    otherwise short). The sender never appears.
+  - `evidence.success` has the normal shape, with side `sell`; `evidence.receipt` is Y's receipt.
+  - `hkL3Ms` is null, because Y's poll starts only after the success frame and our lookup. `tReceiptMs` is kept.
+  - Every other leg and field is unchanged.
+- **New counters** (no values): `axiomEvmReplacementStarted|Dedup|Capped|Bound|WalletMismatch|NoLeg|Ambiguous|
+  SenderUnproven|BeforeSend|WindowClosed`, `axiomEvmReplacementLookup.<rpc-error|not-found|
+  hash-mismatch|shape>`.
+- **Decrypt scope**: unchanged. The lookup is the addon's own outbound RPC call, like the receipt poll.
+- **Tests**: `TestAxiomEvmReplacementV1041`. Synthetic type-2 txs are signed with two throwaway keys; `_jsonrpc` is a
+  fake; a synchronous runner replaces the daemon threads; recoveries are counted. Covered: no thread and no recovery
+  at the send (buys and sells), material dropped on bind / close / supersede / prune, gates re-checked after
+  recovery, the 4-candidate cap, binding with the exact serialized fields, the
+  receipt following Y (real `_poll_receipt`, including the deadline switch and the restart after a timeout), X fanout
+  folding, the Y repeat, every negative gate, recovery vectors for both y parities plus invalid r/s/points, and that
+  no wallet, r/s, raw tx or calldata is persisted.
+
+EU consumer: accept `-v10.41` in `axiomAddonSupported` and read `evidence.axiomEvmReplacement` (txHash is Y; X is
+`signedTxHash`). Register the new diag keys and the success correlation `user-tx-room+same-nonce-replacement`. Treat
+`hkL3Ms` null on such legs as by design (not missing).
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

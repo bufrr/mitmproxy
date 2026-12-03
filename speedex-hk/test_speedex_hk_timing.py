@@ -2621,6 +2621,11 @@ class TestV1040EgressRefreshInsideTtl(unittest.TestCase):
                 return json.dumps(self.body).encode()
 
         def fake_urlopen(*a, **k):
+            # Only the egress lookup is this test's: stray daemon receipt pollers left by earlier tests also reach
+            # urlopen through _jsonrpc and must not count as fetches (they made this test flaky).
+            req = a[0] if a else k.get("url")
+            if "ip-api.com" not in str(getattr(req, "full_url", req)):
+                raise OSError("network disabled in test")
             test.fetches.append(test.clock[0])
             outcome = test.outcomes.pop(0) if test.outcomes else True
             if outcome is True:
@@ -7176,7 +7181,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.01-vantage-refresh-v10.40")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.03-axiom-evm-replacement-v10.41")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11572,7 +11577,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.01-vantage-refresh-v10.40")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.03-axiom-evm-replacement-v10.41")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12082,7 +12087,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.01-vantage-refresh-v10.40")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.03-axiom-evm-replacement-v10.41")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -12142,8 +12147,8 @@ class TestAxiomSolana(unittest.TestCase):
         _, sig = self.tx()
         room = "sol-v2|user-tx:" + self.USER
         ok = self.frame_obj(sig)
-        self.assertEqual(A._axiom_user_tx_frame(json.dumps(ok).encode()), (["axiomUserTx"], [(sig, "buy")]))
-        self.assertEqual(A._axiom_user_tx_frame(json.dumps(ok)), (["axiomUserTx"], [(sig, "buy")]))
+        self.assertEqual(A._axiom_user_tx_frame(json.dumps(ok).encode()), (["axiomUserTx"], [(sig, "buy", None)]))
+        self.assertEqual(A._axiom_user_tx_frame(json.dumps(ok)), (["axiomUserTx"], [(sig, "buy", None)]))
         cases = [
             ("not-json", b"42[\"user-tx:\"," + b"{}]", True),
             ("not-json", b"\xff\xfeuser-tx:", True),
@@ -12189,7 +12194,7 @@ class TestAxiomSolana(unittest.TestCase):
         _, other = self.tx(0x63)
         ok = self.frame_obj(sig, "sell")
         pub = {"room": "sol-v2|t:Mint" + "8" * 31, "content": [other, "t", "buy", self.PAIR]}
-        expect = (["axiomUserTx"], [(sig, "sell")])
+        expect = (["axiomUserTx"], [(sig, "sell", None)])
         for name, payload, is_text in [
             ("live single object as bytes", json.dumps(ok, separators=(",", ":")).encode(), True),
             ("binary opcode carrying json", json.dumps(ok).encode(), False),
@@ -12212,14 +12217,14 @@ class TestAxiomSolana(unittest.TestCase):
                 self.assertEqual(A._axiom_user_tx_frame(payload, is_text), expect)
         # v10.35: distinct valid signatures are all returned in frame order (each matched to its own leg later)
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([ok, self.frame_obj(other)])),
-                         (["axiomUserTx"], [(sig, "sell"), (other, "buy")]))
+                         (["axiomUserTx"], [(sig, "sell", None), (other, "buy", None)]))
         self.assertEqual(A._axiom_user_tx_frame(json.dumps(self.frame_obj(other)) + "\n" + json.dumps(ok)),
-                         (["axiomUserTx"], [(other, "buy"), (sig, "sell")]))
+                         (["axiomUserTx"], [(other, "buy", None), (sig, "sell", None)]))
         # same signature with both sides → that signature is ambiguous and not returned; others still are
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([ok, self.frame_obj(sig, "buy")])),
                          (["axiomUserTxAmbiguousSide"], []))
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([ok, self.frame_obj(other), self.frame_obj(sig, "buy")])),
-                         (["axiomUserTxAmbiguousSide", "axiomUserTx"], [(other, "buy")]))
+                         (["axiomUserTxAmbiguousSide", "axiomUserTx"], [(other, "buy", None)]))
         # a batch whose only user-tx-looking item is malformed → that item's reason
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([pub, self.frame_obj(sig, room="sol-v2|user-tx:x")])),
                          (["axiomUserTxInvalid.room"], []))
@@ -12374,7 +12379,7 @@ class TestAxiomSolana(unittest.TestCase):
         # at the limit every distinct signature is returned (bounded by AXIOM_USER_TX_BATCH_MAX)
         at = over[1:]
         keys, entries = A._axiom_user_tx_frame(json.dumps(at))
-        self.assertEqual((keys, len(entries), entries[-1]), (["axiomUserTx"], A.AXIOM_USER_TX_BATCH_MAX, (sig, "buy")))
+        self.assertEqual((keys, len(entries), entries[-1]), (["axiomUserTx"], A.AXIOM_USER_TX_BATCH_MAX, (sig, "buy", None)))
         self.ws_frame(json.dumps(at))
         self.assertEqual(leg["tSuccessPushMs"], self.clock)
         self.assertEqual(A.STORE.diag["axiomUserTxNoLeg"], A.AXIOM_USER_TX_BATCH_MAX - 1)
@@ -12399,55 +12404,19 @@ class TestAxiomSolana(unittest.TestCase):
 
 # ── v10.36 Axiom EVM test signer ──────────────────────────────────────────────
 # No secp256k1/RLP library is installed offline, so the test builds and signs EIP-1559 txs itself with a minimal
-# pure-Python secp256k1 ECDSA over a THROWAWAY key (sha256 of a fixed test label below — never a real wallet,
-# never funded). Nothing here comes from a live capture body; addresses/calldata are synthetic.
-_SECP_P = 2**256 - 2**32 - 977
-_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-_SECP_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
-           0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+# pure-Python secp256k1 ECDSA over THROWAWAY keys (sha256 of fixed test labels below — never a real wallet,
+# never funded). Nothing here comes from a live capture body; addresses/calldata are synthetic. v10.41: the curve
+# and RLP helpers moved into the addon (sender recovery); the signer uses them.
+_SECP_P, _SECP_N, _SECP_G = A._SECP_P, A._SECP_N, A._SECP_G
+_secp_add, _secp_mul, _rlp_enc = A._secp_add, A._secp_mul, A._rlp_encode
 _EVM_TEST_KEY = int.from_bytes(__import__("hashlib").sha256(b"speedex-hk-axiom-evm-throwaway-test-key").digest(), "big") % _SECP_N
+_EVM_TEST_KEY2 = int.from_bytes(__import__("hashlib").sha256(b"speedex-hk-axiom-evm-throwaway-test-key-2").digest(), "big") % _SECP_N
 
 
-def _secp_add(a, b):
-    if a is None:
-        return b
-    if b is None:
-        return a
-    if a[0] == b[0] and (a[1] + b[1]) % _SECP_P == 0:
-        return None
-    if a == b:
-        lam = 3 * a[0] * a[0] * pow(2 * a[1], -1, _SECP_P) % _SECP_P
-    else:
-        lam = (b[1] - a[1]) * pow(b[0] - a[0], -1, _SECP_P) % _SECP_P
-    x = (lam * lam - a[0] - b[0]) % _SECP_P
-    return x, (lam * (a[0] - x) - a[1]) % _SECP_P
-
-
-def _secp_mul(k, pt=_SECP_G):
-    out = None
-    while k:
-        if k & 1:
-            out = _secp_add(out, pt)
-        pt = _secp_add(pt, pt)
-        k >>= 1
-    return out
-
-
-def _rlp_enc(item):
-    if isinstance(item, int):
-        item = item.to_bytes((item.bit_length() + 7) // 8, "big") if item else b""
-    if isinstance(item, bytes):
-        if len(item) == 1 and item[0] < 0x80:
-            return item
-        head = 0x80
-        payload = item
-    else:
-        payload = b"".join(_rlp_enc(x) for x in item)
-        head = 0xC0
-    if len(payload) < 56:
-        return bytes([head + len(payload)]) + payload
-    ln = len(payload).to_bytes((len(payload).bit_length() + 7) // 8, "big")
-    return bytes([head + 55 + len(ln)]) + ln + payload
+def _evm_key_addr(key):
+    """Address of a throwaway test key (keccak256 of the uncompressed public key, last 20 bytes)."""
+    pub = _secp_mul(key)
+    return "0x" + A._keccak256(pub[0].to_bytes(32, "big") + pub[1].to_bytes(32, "big"))[-20:].hex()
 
 
 def _evm_type2_tx(chain_id, nonce, data, to=b"\x7a" * 20, key=_EVM_TEST_KEY, r_override=None):
@@ -12541,8 +12510,11 @@ class TestAxiomEvm(unittest.TestCase):
         raw, h = _evm_type2_tx(56, 9, _SWAP_DATA)
         self.assertTrue(_evm_sig_valid(raw), "fixture is a real signature over the throwaway key")
         self.assertEqual(A._evm_raw_tx_hash(raw), h)
-        self.assertEqual(A._axiom_evm_tx_facts(raw), (
-            {"hash": h, "chainId": 56, "chain": "bsc", "nonce": 9, "call": "other"}, None))
+        facts, reason = A._axiom_evm_tx_facts(raw)
+        recover = facts.pop("_recover")
+        self.assertEqual((facts, reason), (
+            {"hash": h, "chainId": 56, "chain": "bsc", "nonce": 9, "call": "other", "to": "0x" + "7a" * 20}, None))
+        self.assertEqual(A._axiom_evm_recover_facts(recover), _evm_key_addr(_EVM_TEST_KEY), "v10.41 sender")
         raw_a, h_a = _evm_type2_tx(4663, 0, _APPROVE_DATA)
         facts, _ = A._axiom_evm_tx_facts(raw_a.upper().replace("0X", "0x"))
         self.assertEqual((facts["hash"], facts["chain"], facts["nonce"], facts["call"]),
@@ -12887,10 +12859,10 @@ class TestAxiomEvmPushV1038(unittest.TestCase):
         h = "0x" + "AB" * 32
         wallet = "0x" + "C" * 40
         self.assertEqual(A._axiom_user_tx_item(self.frame_obj(h, "sell", wallet=wallet)),
-                         (None, (56, h.lower()), "sell"))
+                         (None, (56, h.lower()), "sell", wallet.lower()))
         self.assertEqual(A._axiom_user_tx_item(self.frame_obj(h, chain="rh"))[1][0], 4663)
         self.assertEqual(A._axiom_user_tx_frame(json.dumps(self.frame_obj(h))),
-                         (["axiomUserTx"], [((56, h.lower()), "buy")]))
+                         (["axiomUserTx"], [((56, h.lower()), "buy", _EVM_TEST_ADDR)]))
         _, sol_sig = TestAxiomSolana.tx()
         base = self.frame_obj(h)["content"]
         room = "bnb-v2|user-tx:" + self.USER
@@ -12923,20 +12895,21 @@ class TestAxiomEvmPushV1038(unittest.TestCase):
         self.assertEqual(A._axiom_user_tx_frame(b"\x93\xa5room\xafbnb-v2|user-tx:" + bytes(range(0x80, 0x90)),
                                                 False), (["axiomUserTxInvalid.binary"], []))
         # same (chainId, hash) with both sides in one frame → ambiguous, not returned; a second item with another
-        # (shape-valid) wallet is not a conflict: the wallet is never compared
+        # (shape-valid) wallet is not a conflict for exact-hash adoption (v10.41: that entry's wallet is None, so a
+        # same-nonce replacement bind can never use it)
         other = "0x" + "cd" * 32
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([self.frame_obj(h), self.frame_obj(h, "sell")])),
                          (["axiomUserTxAmbiguousSide"], []))
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([self.frame_obj(h), self.frame_obj(h, "sell"),
                                                             self.frame_obj(other, "sell")])),
-                         (["axiomUserTxAmbiguousSide", "axiomUserTx"], [((56, other), "sell")]))
+                         (["axiomUserTxAmbiguousSide", "axiomUserTx"], [((56, other), "sell", _EVM_TEST_ADDR)]))
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([self.frame_obj(h), self.frame_obj(h, wallet=wallet)])),
-                         (["axiomUserTx"], [((56, h.lower()), "buy")]))
+                         (["axiomUserTx"], [((56, h.lower()), "buy", None)]))
         # same hash on two chains is two identities; mixed Solana + EVM batch keeps frame order
         self.assertEqual(A._axiom_user_tx_frame(json.dumps([self.frame_obj(h), self.frame_obj(h, chain="rh"),
                                                             TestAxiomSolana.frame_obj(TestAxiomSolana, sol_sig)])),
-                         (["axiomUserTx"], [((56, h.lower()), "buy"), ((4663, h.lower()), "buy"),
-                                            (sol_sig, "buy")]))
+                         (["axiomUserTx"], [((56, h.lower()), "buy", _EVM_TEST_ADDR),
+                                            ((4663, h.lower()), "buy", _EVM_TEST_ADDR), (sol_sig, "buy", None)]))
 
     # ── adoption ──
     def test_bsc_buy_success_l1a_and_receipt_l3(self):
@@ -13100,6 +13073,713 @@ class TestAxiomEvmPushV1038(unittest.TestCase):
             self.assertNotIn(value.lower(), dump)
         self.assertFalse([k for k in A.STORE.diag if k.startswith("axiomUserTxInvalid.")
                           and k[len("axiomUserTxInvalid."):] not in A.AXIOM_USER_TX_INVALID_REASONS])
+
+
+_REAL_POLL_RECEIPT = A._poll_receipt  # captured before any setUp patches it (v10.41 receipt-switch tests)
+_SELL_DATA = bytes.fromhex("18cbafe5") + b"\x00" * 31 + b"\x02" + b"\x00" * 64  # synthetic sell calldata
+
+
+class TestAxiomEvmReplacementV1041(unittest.TestCase):
+    """v10.41: an Axiom BSC sell whose page-signed tx X (order leg keyed (56, X)) is replaced on chain by Y (same
+    sender, nonce and `to`). The bnb-v2 user-tx frame for Y has no hash match → one resolver (synchronous here)
+    proves Y with eth_getTransactionByHash (fake _jsonrpc) and binds it to X's leg. Txs are signed with throwaway
+    keys; every hash, address and RPC answer is synthetic."""
+
+    USER = TestAxiomEvmPushV1038.USER
+    PAIR = TestAxiomEvmPushV1038.PAIR
+    TOKEN = TestAxiomEvmPushV1038.TOKEN
+    COOKIE = TestAxiomEvm.COOKIE
+    open = TestAxiomEvm.open
+    post = TestAxiomEvm.post
+    legs = TestAxiomEvm.legs
+    rows = TestAxiomEvm.rows
+    frame_obj = TestAxiomEvmPushV1038.frame_obj
+    frame = TestAxiomEvmPushV1038.frame
+
+    SENDER = _evm_key_addr(_EVM_TEST_KEY)
+    OTHER_SENDER = _evm_key_addr(_EVM_TEST_KEY2)
+    ROUTER = "0x" + "7a" * 20
+    Y = "0x" + "e1" * 32  # the replacement tx Y (never sent by the page)
+    BSC_RPCS = A._receipt_rpcs(A.CHAINS["bsc"])
+
+    def setUp(self):
+        TestAxiomEvm.setUp(self)
+        self.calls = []
+        self.lookup = None  # value, exception instance or callable(url) for eth_getTransactionByHash
+        self.deferred = []  # jobs held back by a deferring runner
+        self.defer = set()  # job functions to hold back
+        self.spawned = []  # every job handed to the spawn hook (function names)
+        self.recoveries = []  # every secp256k1 recovery call (results)
+        self.recover_hook = None  # optional callable(result) → result, run inside each recovery
+        real_recover = A._evm_recover_sender
+
+        def counting_recover(*args):
+            out = real_recover(*args)
+            if self.recover_hook is not None:
+                out = self.recover_hook(out)
+            self.recoveries.append(out)
+            return out
+
+        for target, replacement in [
+            ("_axiom_evm_spawn", self.spawn),
+            ("_jsonrpc", self.rpc),
+            ("AXIOM_EVM_REPLACEMENT_LOOKUP_GAP_S", 0),
+            ("_evm_recover_sender", counting_recover),
+        ]:
+            p = patch.object(A, target, replacement); p.start(); self.addCleanup(p.stop)
+
+    def spawn(self, fn, *args):
+        self.spawned.append(fn.__name__)
+        if fn in self.defer:
+            self.deferred.append((fn, args))
+        else:
+            fn(*args)
+
+    def run_deferred(self):
+        jobs, self.deferred = self.deferred, []
+        for fn, args in jobs:
+            fn(*args)
+
+    def rpc(self, url, method, params, timeout=10):
+        self.calls.append((url, method, list(params)))
+        v = self.lookup(url) if callable(self.lookup) else self.lookup
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+    def ytx(self, nonce=7, frm=None, to=None, **over):
+        """Synthetic eth_getTransactionByHash answer for Y (mixed-case from; carries r/s/input like a real node)."""
+        out = {
+            "hash": self.Y, "type": "0x2", "chainId": "0x38", "blockNumber": "0x2dc6c0b",
+            "blockHash": "0x" + "4b" * 32, "from": (frm or self.SENDER).upper().replace("0X", "0x"),
+            "nonce": hex(nonce), "to": to if to is not None else self.ROUTER, "gas": "0x3d090",
+            "input": "0x18cbafe5" + "c3" * 40, "r": "0x" + "d4" * 32, "s": "0x" + "5e" * 32, "v": "0x1",
+            "yParity": "0x1", "value": "0x0", "maxFeePerGas": "0xb2d05e00", "transactionIndex": "0x7",
+        }
+        out.update(over)
+        return {k: v for k, v in out.items() if v is not Ellipsis}
+
+    def sell(self, nonce=7, key=_EVM_TEST_KEY, to=b"\x7a" * 20, data=_SELL_DATA, chain_id=56):
+        raw, h = _evm_type2_tx(chain_id, nonce, data, to=to, key=key)
+        self.post("axiom-bnb-api" if chain_id == 56 else "axiom-rh-api", [raw])
+        return next(x for x in self.legs() if x["_axiomEvmKey"][1] == h), h, raw
+
+    def y_frame(self, side="sell", wallet=None, y=None, chain="bnb"):
+        self.frame(self.frame_obj(y or self.Y, side, chain=chain, wallet=wallet or self.SENDER))
+
+    def lookups(self):
+        return [c for c in self.calls if c[1] == "eth_getTransactionByHash"]
+
+    def rdiag(self, key):
+        return A.STORE.diag.get("axiomEvmReplacement" + key, 0)
+
+    def assert_unbound(self, leg, x, counter, lookups=1):
+        self.assertEqual(self.rdiag(counter), 1, counter)
+        self.assertEqual(self.rdiag("Bound"), 0)
+        self.assertEqual(len(self.lookups()), lookups)
+        self.assertEqual((leg["txHash"], leg["tSuccessPushMs"], leg["successEvidence"]), (x, None, None))
+        self.assertNotIn("_axiomEvmReplacement", leg)
+        self.assertNotIn("_axiomEvmReplacementKey", leg)
+        self.assertNotIn("_receiptSwitch", leg)
+        A.STORE.mark_close(self.run)
+        self.assertNotIn("_axiomEvmRecover", leg, "material dropped when the window freezes")
+        row = self.rows()[0]
+        self.assertNotIn("axiomEvmReplacement", row["evidence"])
+        self.assertEqual((row["txHash"], row["incomplete"]), (x, "no-success-observed"))
+
+    # ── recovery ──
+    def test_recover_sender_both_parities_and_invalid(self):
+        seen = set()
+        for key in (_EVM_TEST_KEY, _EVM_TEST_KEY2):
+            for nonce in range(12):
+                raw, _ = _evm_type2_tx(56, nonce, _SELL_DATA, key=key)
+                facts, _ = A._axiom_evm_tx_facts(raw)
+                unsigned, y, r, s = facts["_recover"]
+                seen.add(y)
+                with self.subTest(nonce=nonce, y=y):
+                    self.assertEqual(A._axiom_evm_recover_facts(facts["_recover"]), _evm_key_addr(key))
+                    self.assertNotEqual(A._axiom_evm_recover_facts((unsigned, 1 - y, r, s)), _evm_key_addr(key))
+        self.assertEqual(seen, {0, 1}, "both y parities covered")
+        self.assertNotEqual(self.SENDER, self.OTHER_SENDER)
+        raw, _ = _evm_type2_tx(56, 3, _SELL_DATA)
+        unsigned, y, r, s = A._axiom_evm_tx_facts(raw)[0]["_recover"]
+        z = A._keccak256(b"\x02" + A._rlp_encode(unsigned))
+        self.assertEqual(A._evm_recover_sender(z, y, r, s), self.SENDER)
+        off_curve = next(x for x in range(1, 100)
+                         if pow((x ** 3 + 7) % _SECP_P, (_SECP_P + 1) // 4, _SECP_P) ** 2 % _SECP_P != (x ** 3 + 7) % _SECP_P)
+        for name, args in [
+            ("r=0", (z, y, 0, s)), ("s=0", (z, y, r, 0)), ("r=n", (z, y, _SECP_N, s)), ("s=n", (z, y, r, _SECP_N)),
+            ("r>n", (z, y, _SECP_N + 5, s)), ("s<0", (z, y, r, -s)), ("y=2", (z, 2, r, s)), ("y=None", (z, None, r, s)),
+            ("hash 31 bytes", (z[:31], y, r, s)), ("hash str", (z.hex(), y, r, s)), ("r not int", (z, y, str(r), s)),
+            ("r off curve", (z, y, off_curve, s)),
+        ]:
+            with self.subTest(name):
+                self.assertIsNone(A._evm_recover_sender(*args))
+        self.assertIsNone(A._axiom_evm_recover_facts(None))
+
+    def test_recovery_material_only_on_bsc_order_legs(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}, {"platform": "axiom", "chain": "robinhood",
+                                                                      "rounds": 1}])
+        leg, _, raw = self.sell(7)
+        appr, h_appr = _evm_type2_tx(56, 8, _APPROVE_DATA)
+        self.post("axiom-bnb-api", [appr])
+        appr_leg = next(x for x in self.legs() if x["txHash"] == h_appr)
+        rh, _, _ = self.sell(3, chain_id=4663)
+        unsigned, y, r, s = leg["_axiomEvmRecover"]
+        fields = A._rlp_decode(bytes.fromhex(raw[2:]), 1)[0]
+        self.assertEqual((unsigned, y, r, s), (fields[:9], fields[9] == b"\x01", int.from_bytes(fields[10], "big"),
+                                               int.from_bytes(fields[11], "big")))
+        self.assertEqual(leg["_axiomEvmTo"], self.ROUTER)
+        for x in (appr_leg, rh):
+            self.assertNotIn("_axiomEvmRecover", x)
+            self.assertNotIn("_axiomEvmTo", x)
+        for x in (leg, appr_leg, rh):
+            self.assertNotIn("_axiomEvmFrom", x)
+        self.assertEqual((self.spawned, self.recoveries), ([], []), "nothing recovered or spawned at the send")
+        # the timeline never carries the material, even while the window is open
+        dump = json.dumps([A.STORE.timeline(self.run, full=True), A.STORE.timeline(self.run)], default=str)
+        self.assertNotIn("_axiomEvmRecover", dump)
+        self.assertNotIn(str(r), dump)
+        self.assertNotIn(fields[10].hex(), dump)
+
+    def test_no_recovery_or_thread_at_send_for_buys_and_sells(self):
+        """The click instant: a new BSC order leg (buy or sell) starts no thread and no recovery; an exact-hash
+        success (buy or sell) needs none either."""
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 3}])
+        buy, h_buy, _ = self.sell(4, data=_SWAP_DATA)
+        sell, h_sell, _ = self.sell(5)
+        self.assertEqual((self.spawned, self.recoveries), ([], []))
+        self.clock += 700
+        self.frame(self.frame_obj(h_buy, "buy", wallet=self.SENDER))
+        self.frame(self.frame_obj(h_sell, "sell", wallet=self.SENDER))
+        self.assertEqual((buy["successEvidence"]["correlation"], sell["successEvidence"]["correlation"]),
+                         ("user-tx-room+send-sig", "user-tx-room+send-sig"))
+        self.assertEqual((self.spawned, self.recoveries, self.calls), ([], [], []))
+        # an unmatched BSC buy frame never reaches a lookup or recovery either
+        self.y_frame(side="buy")
+        self.assertEqual((self.spawned, self.recoveries, self.calls), ([], [], []))
+        # only a replacement resolver spawns and recovers (one candidate → one recovery), after its lookup
+        leg, x, _ = self.sell(6)
+        self.assertEqual((self.spawned, self.recoveries), ([], []))
+        self.clock += 300
+        self.lookup = self.ytx(6)
+        self.y_frame()
+        self.assertEqual((self.spawned, self.recoveries), (["_axiom_evm_replacement_resolve"], [self.SENDER]))
+        self.assertEqual((self.rdiag("Bound"), leg["txHash"]), (1, self.Y))
+
+    def test_recovery_material_dropped_on_bind_close_and_supersede(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 3}])
+        leg, x, _ = self.sell(7)
+        other, _, _ = self.sell(8)  # never replaced
+        self.clock += 400
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual(self.rdiag("Bound"), 1)
+        self.assertNotIn("_axiomEvmRecover", leg, "dropped on bind")
+        self.assertIn("_axiomEvmRecover", other, "kept while the window is open")
+        A.STORE.mark_close(self.run)
+        self.assertNotIn("_axiomEvmRecover", other, "dropped when the window closes")
+        # a window superseded by a new mark (or TTL) freezes the same way
+        fresh()
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        old, _, _ = self.sell(9)
+        self.assertIn("_axiomEvmRecover", old)
+        A.STORE.mark_open("next-window")
+        self.assertNotIn("_axiomEvmRecover", old, "dropped when a new window supersedes the run")
+        # prune drops it too (defensive: a pruned run's legs are already frozen)
+        leg_p = {"_axiomEvmRecover": ("x",)}
+        A.STORE.marks["gone-run"] = {"opened": 0.0, "closed": 1.0}
+        A.STORE.legs["gone-run"] = [leg_p]
+        with patch.object(A, "RETENTION_RUNS", 0):
+            A.STORE._prune_locked()
+        self.assertNotIn("_axiomEvmRecover", leg_p)
+        self.assertIn("gone-run", A.STORE.gone)
+
+    def test_more_candidates_than_recover_cap_is_ambiguous_without_recovery(self):
+        n = A.AXIOM_EVM_REPLACEMENT_RECOVER_MAX + 1
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": n}])
+        legs = [self.sell(7, data=_SELL_DATA + bytes([i]))[0] for i in range(n)]
+        self.clock += 400
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual((self.rdiag("Ambiguous"), self.rdiag("Bound"), self.recoveries), (1, 0, []))
+        self.assertTrue(all(x["tSuccessPushMs"] is None for x in legs))
+
+    def test_two_candidates_only_the_recovered_sender_binds(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 2}])
+        mine, x, _ = self.sell(7)
+        theirs, x2, _ = self.sell(7, key=_EVM_TEST_KEY2)
+        self.clock += 400
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual(sorted(self.recoveries), sorted([self.SENDER, self.OTHER_SENDER]))
+        self.assertEqual((self.rdiag("Bound"), mine["txHash"], theirs["txHash"], theirs["tSuccessPushMs"]),
+                         (1, self.Y, x2, None))
+
+    def test_bind_rechecks_gates_after_recovery(self):
+        """State may change while senders are recovered outside the lock: the bind re-checks every gate."""
+        cases = {
+            "window closes": (lambda leg: A.STORE.mark_close(self.run), "WindowClosed"),
+            "receipt lands": (lambda leg: A._settle_receipt(leg, {
+                "rpc": "stub", "chain": "bsc", "pollIntervalMs": 800, "status": 1,
+                "blockHash": "0x" + "11" * 32, "blockNumber": "0x1"}), "NoLeg"),
+            "exact success lands": (lambda leg: self.frame(self.frame_obj(leg["_axiomEvmKey"][1], "sell",
+                                                                          wallet=self.SENDER)), "NoLeg"),
+            "new candidate appears": (lambda leg: self.sell(7, data=_SELL_DATA + b"\x09"), "Ambiguous"),
+        }
+        for name, (change, counter) in cases.items():
+            with self.subTest(name):
+                fresh()
+                self.calls, self.recoveries = [], []
+                self.open([{"platform": "axiom", "chain": "bsc", "rounds": 2}])
+                leg, x, _ = self.sell(7)
+                self.clock += 400
+                self.lookup = self.ytx(7)
+                done = []
+
+                def hook(out, leg=leg, change=change):
+                    if not done:
+                        done.append(1)
+                        change(leg)
+                    return out
+
+                self.recover_hook = hook
+                self.y_frame()
+                self.recover_hook = None
+                self.assertEqual((self.rdiag(counter), self.rdiag("Bound"), leg.get("_axiomEvmReplacementKey")),
+                                 (1, 0, None))
+                self.assertNotEqual(leg["txHash"], self.Y)
+
+    # ── positive ──
+    def test_bsc_sell_binds_same_nonce_replacement(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, raw_x = self.sell(7)
+        t0 = leg["tOrderOutMs"]
+        self.assertEqual(self.polls, [x], "X's receipt poll started at the send")
+        self.clock += 900
+        t_frame = self.clock
+        self.lookup = self.ytx(7)
+        self.y_frame(wallet=self.SENDER.upper().replace("0X", "0x"))
+        self.assertEqual(self.lookups(), [(self.BSC_RPCS[0], "eth_getTransactionByHash", [self.Y])])
+        self.assertEqual((leg["txHash"], leg["tSuccessPushMs"], leg["_axiomEvmKey"], leg["_anchor"]["txHash"]),
+                         (self.Y, t_frame, (56, x), x))
+        self.assertEqual(leg["_axiomEvmReplacementKey"], (56, self.Y))
+        self.assertEqual(leg["_receiptSwitch"]["txHash"], self.Y)
+        self.assertGreaterEqual(leg["_receiptSwitch"]["deadline"], time.monotonic() + 29)
+        self.assertEqual(self.polls, [x], "the live X poller switches; no second poller")
+        self.assertEqual(self.recoveries, [self.SENDER], "one lazy recovery, after the lookup")
+        self.assertNotIn("_axiomEvmRecover", leg)
+        d = A.STORE.diag
+        self.assertEqual((d["axiomUserTxNoLeg"], d.get("axiomUserTxAdopted", 0), self.rdiag("Started"),
+                          self.rdiag("Bound"), A.STORE.run_diag[self.run]["axiomEvmReplacementBound"]), (1, 0, 1, 1, 1))
+        # a repeat frame for Y now matches the leg (replacement key): repeat, frozen, no second lookup
+        self.clock += 30
+        self.y_frame()
+        self.assertEqual((leg["tSuccessPushMs"], d["axiomUserTxRepeat"], len(self.lookups()), self.rdiag("Started")),
+                         (t_frame, 1, 1, 1))
+        # a later fanout of X still folds into the leg
+        self.clock += 10
+        self.post("axiom-bnb-api", [raw_x])
+        self.assertEqual((len(self.legs()), leg["_axiomEvmSend"]["fanout"], d["axiomEvmSendFold"]), (1, 2, 1))
+        # the receipt of Y
+        self.clock += 400
+        A._settle_receipt(leg, {"rpc": self.BSC_RPCS[0], "chain": "bsc", "pollIntervalMs": 800, "status": 1,
+                                "blockHash": "0x" + "4b" * 32, "blockNumber": "0x2dc6c0b"})
+        A.STORE.mark_close(self.run)
+        tl = A.STORE.timeline(self.run, full=True)
+        row = self.rows()[0]
+        digest = __import__("hashlib").sha256(self.Y.encode()).hexdigest()
+        self.assertEqual(row["evidence"]["axiomEvmReplacement"], {
+            "version": 1, "signedTxHash": x, "txHash": self.Y, "chainId": 56, "nonce": 7,
+            "correlation": "same-chain+same-sender+same-nonce+same-to"})
+        self.assertEqual(row["evidence"]["success"], {
+            "version": 1, "platform": "axiom", "channel": "axiom-user-tx-ws", "status": "success", "txHash": self.Y,
+            "txDigest": "-".join(digest[i:i + 16] for i in range(0, 64, 16)), "matchedKeys": ["txHash"],
+            "correlation": "user-tx-room+same-nonce-replacement", "observedAtMs": t_frame,
+            "frameSha": leg["wsSha"], "side": "sell"})
+        self.assertEqual(set(row["evidence"]["success"]), set(TestAxiomSolanaEvidenceKeys.KEYS))
+        self.assertEqual(row["evidence"]["receipt"], {"rpc": self.BSC_RPCS[0], "chain": "bsc", "pollIntervalMs": 800,
+                                                      "status": 1, "blockHash": "0x" + "4b" * 32,
+                                                      "blockNumber": "0x2dc6c0b"})
+        self.assertEqual(row["evidence"]["axiomEvmSend"]["nonce"], 7)
+        self.assertEqual(row["evidence"]["anchor"]["keys"], ["txHash"])
+        self.assertEqual((row["txHash"], row["incomplete"], row["hkL1aMs"], row["hkL3Ms"], row["tReceiptMs"],
+                          row["tSuccessPushMs"], row["hkL3MsVetoed"]),
+                         (self.Y, None, 900, None, t0 + 1340, t_frame, None))
+        self.assertEqual((tl["counts"]["attempted"], tl["counts"]["observed"]), (1, 1))
+        self.assertEqual(row["chainHead"]["inclusion"]["height"], 0x2dc6c0b)
+        short = next(r for r in A.STORE.timeline(self.run)["legs"] if r.get("platform") == "axiom")
+        rep = short["evidence"]["axiomEvmReplacement"]
+        self.assertEqual((short["txHash"], rep["txHash"], rep["signedTxHash"], short["evidence"]["success"]["txHash"]),
+                         (A._short_hash(self.Y), A._short_hash(self.Y), A._short_hash(x), A._short_hash(self.Y)))
+        # the bound row has exactly the normal row keys; evidence adds only axiomEvmReplacement
+        normal = self.normal_row()
+        self.assertEqual(set(row), set(normal))
+        self.assertEqual(set(row["evidence"]) - set(normal["evidence"]), {"axiomEvmReplacement"})
+
+    def normal_row(self):
+        """A v10.38 exact-hash BSC sell row in a separate store (shape reference)."""
+        saved, saved_clock = A.STORE, self.clock
+        try:
+            fresh()
+            run = self.run
+            A.STORE.mark_open(run, manifest={"version": 1, "runId": run,
+                                             "legs": [{"platform": "axiom", "chain": "bsc", "rounds": 1}]})
+            self.clock += 100
+            leg, x, _ = self.sell(9)
+            self.clock += 500
+            self.frame(self.frame_obj(x, "sell", wallet=self.SENDER))
+            A._settle_receipt(leg, {"rpc": "stub", "chain": "bsc", "pollIntervalMs": 800, "status": 1,
+                                    "blockHash": "0x" + "11" * 32, "blockNumber": "0x1"})
+            A.STORE.mark_close(run)
+            row = self.rows()[0]
+            assert row["hkL3Ms"] is not None and "axiomEvmReplacement" not in row["evidence"]
+            return row
+        finally:
+            A.STORE, self.clock = saved, saved_clock
+
+    def test_receipt_poller_switches_to_replacement(self):
+        """Real _poll_receipt: polling X, the bind lands between two rounds → the next round polls Y and only a
+        receipt whose transactionHash is Y is accepted."""
+        p = patch.object(A, "RECEIPT_POLL_INTERVAL_S", 0.001); p.start(); self.addCleanup(p.stop)
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        polled = []
+
+        def lookup(url):
+            method = self.calls[-1][1]
+            h = self.calls[-1][2][0]
+            if method == "eth_getTransactionByHash":
+                return self.ytx(7)
+            polled.append(h)
+            if h == x:
+                if "_axiomEvmReplacementKey" not in leg:
+                    self.clock += 700
+                    self.y_frame()  # bind happens while X's poller is between rounds
+                return {"transactionHash": x, "status": "0x1", "blockHash": "0x" + "aa" * 32, "blockNumber": "0x5"} \
+                    if len(polled) > 3 else None
+            # a node answering with a different tx's receipt is not adopted
+            if len(polled) == 2:
+                return {"transactionHash": x, "status": "0x1", "blockHash": "0x" + "aa" * 32, "blockNumber": "0x5"}
+            return {"transactionHash": self.Y, "status": "0x1", "blockHash": "0x" + "bb" * 32, "blockNumber": "0x6"}
+
+        self.lookup = lookup
+        _REAL_POLL_RECEIPT(self.run, leg, "bsc", x, self.rpc)
+        self.assertEqual(polled, [x, self.Y, self.Y])
+        self.assertEqual((leg["receipt"]["blockHash"], leg["receipt"]["blockNumber"], leg["incomplete"]),
+                         ("0x" + "bb" * 32, "0x6", None))
+        self.assertEqual(self.rdiag("Bound"), 1)
+
+    def test_poller_deadline_picks_up_switch_atomically(self):
+        """A bind that lands after the poller's last look is picked up at its deadline (never settled as timeout),
+        and the deadline is extended to ≥ bind + 30 s."""
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual(self.rdiag("Bound"), 1)
+        # finish with the old hash returns the switch and settles nothing
+        self.assertEqual(A._receipt_poll_finish(leg, x, "receipt poll timeout")["txHash"], self.Y)
+        self.assertIsNone(leg["incomplete"])
+        # a poller whose own deadline is already over still polls Y (extended deadline) and gets its receipt
+        p = patch.object(A, "RECEIPT_POLL_TIMEOUT_S", 0.0); p.start(); self.addCleanup(p.stop)
+        self.lookup = lambda url: {"transactionHash": self.Y, "status": "0x1", "blockHash": "0x" + "cc" * 32,
+                                   "blockNumber": "0x7"}
+        _REAL_POLL_RECEIPT(self.run, leg, "bsc", x, self.rpc)
+        self.assertEqual([c[2][0] for c in self.calls if c[1] == "eth_getTransactionReceipt"], [self.Y])
+        self.assertEqual((leg["receipt"]["blockNumber"], leg["incomplete"]), ("0x7", None))
+        # with the switched hash (or no switch) the deadline settles the timeout as before
+        other = {"runId": self.run, "tReceiptMs": None, "incomplete": None}
+        self.assertIsNone(A._receipt_poll_finish(other, x, "receipt poll timeout"))
+        self.assertEqual(other["incomplete"], "receipt poll timeout")
+
+    def test_bind_between_last_look_and_deadline_is_not_lost(self):
+        """The bind lands exactly between the poller's switch check and its deadline check (injected through a
+        clock proxy on the addon's `time`): the deadline path (_receipt_poll_finish, under the lock) must take the
+        switch and poll Y, not settle 'receipt poll timeout'."""
+        real_time = time
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        state = {"n": 0, "busy": False}
+        test = self
+
+        class Clock:
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+
+            def monotonic(self):
+                if not state["busy"]:
+                    state["n"] += 1
+                    if state["n"] == 2:  # 1 = the poller's t0, 2 = its first deadline check
+                        state["busy"] = True
+                        try:
+                            test.y_frame()
+                        finally:
+                            state["busy"] = False
+                return real_time.monotonic()
+
+        def answer(url):
+            method, params = self.calls[-1][1], self.calls[-1][2]
+            if method == "eth_getTransactionByHash":
+                return self.ytx(7)
+            return {"transactionHash": params[0], "status": "0x1", "blockHash": "0x" + "dd" * 32,
+                    "blockNumber": "0x8"}
+
+        self.lookup = answer
+        with patch.object(A, "RECEIPT_POLL_TIMEOUT_S", 0.0), patch.object(A, "time", Clock()):
+            _REAL_POLL_RECEIPT(self.run, leg, "bsc", x, self.rpc)
+        self.assertEqual(state["n"] >= 2, True)
+        self.assertEqual(self.rdiag("Bound"), 1)
+        self.assertEqual([c[2][0] for c in self.calls if c[1] == "eth_getTransactionReceipt"], [self.Y])
+        self.assertEqual((leg["incomplete"], leg["receipt"]["blockNumber"]), (None, "0x8"))
+
+    def test_bind_after_x_poller_timed_out_restarts_on_y(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        A._settle_incomplete(leg, "receipt poll timeout")  # X's poller already gave up
+        self.clock += 800
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual((self.rdiag("Bound"), leg["incomplete"], leg["receiptPolling"]), (1, None, True))
+        self.assertEqual(self.polls, [x, self.Y], "a new poller on Y")
+
+    def test_sender_unrecoverable_then_retry_keeps_first_frame(self):
+        """SenderUnproven = the recovery returned None: no bind; a later frame re-arms and binds with the first
+        frame's frozen time."""
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 600
+        t_first = self.clock
+        self.lookup = self.ytx(7)
+        self.recover_hook = lambda out: None
+        self.y_frame()
+        self.recover_hook = None
+        self.assertEqual((self.rdiag("SenderUnproven"), self.rdiag("Bound"), leg["tSuccessPushMs"]), (1, 0, None))
+        self.assertIn("_axiomEvmRecover", leg, "material kept for a retry while the window is open")
+        self.clock += 200
+        self.y_frame()  # re-armed by a later frame: the first frame's time/sha stay frozen
+        self.assertEqual((self.rdiag("Bound"), self.rdiag("Started"), leg["tSuccessPushMs"]), (1, 2, t_first))
+        self.assertEqual(leg["successEvidence"]["observedAtMs"], t_first)
+
+    def test_pending_dedup_and_per_run_cap(self):
+        self.defer = {A._axiom_evm_replacement_resolve}
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 600
+        self.y_frame()
+        self.y_frame()
+        self.assertEqual((self.rdiag("Started"), self.rdiag("Dedup"), len(self.deferred)), (1, 1, 1))
+        self.lookup = None
+        self.run_deferred()
+        self.assertEqual(self.rdiag("Lookup.not-found"), 1)
+        self.defer = set()
+        for i in range(A.AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN - 1):
+            self.y_frame(y="0x" + ("%02x" % (0x10 + i)) * 32)
+        self.assertEqual(self.rdiag("Started"), A.AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN)
+        self.y_frame(y="0x" + "f9" * 32)
+        self.y_frame()  # the failed Y would re-arm, but the run is at its cap
+        self.assertEqual((self.rdiag("Capped"), self.rdiag("Started")), (2, A.AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN))
+        self.assertEqual(len(A.STORE.axiom_evm_replacements[self.run]["entries"]),
+                         A.AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN)
+        self.assertIsNone(leg["tSuccessPushMs"])
+
+    # ── negative ──
+    def test_different_nonce(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        self.lookup = self.ytx(8)
+        self.y_frame()
+        self.assert_unbound(leg, x, "NoLeg")
+
+    def test_different_sender(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7, key=_EVM_TEST_KEY2)
+        self.clock += 500
+        self.lookup = self.ytx(7)  # Y from SENDER, the leg signed by OTHER_SENDER
+        self.y_frame()
+        self.assertEqual(self.recoveries, [self.OTHER_SENDER])
+        self.assert_unbound(leg, x, "NoLeg")
+
+    def test_different_to(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        self.lookup = self.ytx(7, to="0x" + "8b" * 20)
+        self.y_frame()
+        self.assert_unbound(leg, x, "NoLeg")
+
+    def test_frame_wallet_differs_from_y_sender(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        self.lookup = self.ytx(7)
+        self.y_frame(wallet=self.OTHER_SENDER)
+        self.assert_unbound(leg, x, "WalletMismatch")
+
+    def test_two_candidate_legs_same_nonce(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 2}])
+        leg, x, _ = self.sell(7)
+        self.clock += 2000
+        leg2, x2, _ = self.sell(7, data=_SELL_DATA + b"\x01")
+        self.assertNotEqual(x, x2)
+        self.clock += 500
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual(self.rdiag("Ambiguous"), 1)
+        self.assertIsNone(leg2["tSuccessPushMs"])
+        self.assert_unbound(leg, x, "Ambiguous")
+
+    def test_frame_before_send(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock = leg["tOrderOutMs"] - 5
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assert_unbound(leg, x, "BeforeSend")
+
+    def test_lookup_failures(self):
+        rpcs = self.BSC_RPCS
+        cases = [
+            ("null", None, "not-found"),
+            ("raises", OSError("synthetic rpc failure"), "rpc-error"),
+            ("wrong hash", self.ytx(7, hash="0x" + "e2" * 32), "hash-mismatch"),
+            ("no hash", self.ytx(7, hash=...), "hash-mismatch"),
+            ("wrong chainId", self.ytx(7, chainId="0x1"), "shape"),
+            ("no blockNumber", self.ytx(7, blockNumber=None), "shape"),
+            ("pending", self.ytx(7, blockNumber=...), "shape"),
+            ("type 0", self.ytx(7, type="0x0"), "shape"),
+            ("no from", self.ytx(7, **{"from": None}), "shape"),
+            ("no nonce", {k: v for k, v in self.ytx(7).items() if k != "nonce"}, "shape"),
+            ("not an object", ["x"], "shape"),
+        ]
+        for name, answer, reason in cases:
+            with self.subTest(name):
+                fresh()
+                self.calls = []
+                self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+                leg, x, _ = self.sell(7)
+                self.clock += 500
+                self.lookup = answer
+                self.y_frame()
+                self.assertEqual(self.rdiag("Lookup." + reason), 1)
+                self.assertEqual([c[0] for c in self.lookups()],
+                                 [rpcs[i % len(rpcs)] for i in range(A.AXIOM_EVM_REPLACEMENT_LOOKUP_TRIES)],
+                                 "bounded tries, endpoints rotate")
+                self.assert_unbound(leg, x, "Lookup." + reason, lookups=A.AXIOM_EVM_REPLACEMENT_LOOKUP_TRIES)
+        # a transient failure followed by the proof binds within the tries
+        fresh()
+        self.calls = []
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        answers = [OSError("x"), None, self.ytx(7, blockNumber=None), self.ytx(7)]
+        self.lookup = lambda url: answers.pop(0)
+        self.y_frame()
+        self.assertEqual((self.rdiag("Bound"), len(self.lookups()), leg["txHash"]), (1, 4, self.Y))
+
+    def test_window_closed_before_bind(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+
+        def close_then_answer(url):
+            A.STORE.mark_close(self.run)
+            return self.ytx(7)
+
+        self.lookup = close_then_answer
+        self.y_frame()
+        self.assertEqual((self.rdiag("WindowClosed"), self.rdiag("Bound"), leg["txHash"], leg["tSuccessPushMs"]),
+                         (1, 0, x, None))
+        self.assertNotIn(self.run, A.STORE.axiom_evm_replacements, "freeze drops the pending state")
+        self.assertEqual(self.rows()[0]["incomplete"], "no-success-observed")
+
+    def test_leg_with_success_or_receipt_never_rebinds(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 2}])
+        leg, x, _ = self.sell(7)
+        self.clock += 400
+        self.frame(self.frame_obj(x, "sell", wallet=self.SENDER))  # exact-hash success of X
+        self.assertEqual(leg["successEvidence"]["correlation"], "user-tx-room+send-sig")
+        self.clock += 100
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual((self.rdiag("NoLeg"), leg["txHash"], leg["successEvidence"]["txHash"]), (1, x, x))
+        leg2, x2, _ = self.sell(8)
+        A._settle_receipt(leg2, {"rpc": "stub", "chain": "bsc", "pollIntervalMs": 800, "status": 1,
+                                 "blockHash": "0x" + "11" * 32, "blockNumber": "0x1"})
+        self.clock += 300
+        self.lookup = self.ytx(8, hash="0x" + "e3" * 32)
+        self.y_frame(y="0x" + "e3" * 32)
+        self.assertEqual((self.rdiag("NoLeg"), self.rdiag("Bound"), leg2["txHash"], leg2["tSuccessPushMs"]),
+                         (2, 0, x2, None))
+
+    def test_buy_side_no_lookup(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, x, _ = self.sell(7)
+        self.clock += 500
+        self.lookup = self.ytx(7)
+        self.y_frame(side="buy")
+        self.assertEqual((self.calls, A.STORE.diag["axiomUserTxNoLeg"]), ([], 1))
+        self.assertFalse([k for k in A.STORE.diag if k.startswith("axiomEvmReplacement")])
+        self.assertIsNone(leg["tSuccessPushMs"])
+
+    def test_robinhood_no_lookup(self):
+        self.open([{"platform": "axiom", "chain": "robinhood", "rounds": 1}])
+        leg, x, _ = self.sell(7, chain_id=4663)
+        self.clock += 500
+        self.lookup = self.ytx(7, chainId="0x1237")
+        self.y_frame(chain="rh")
+        self.assertEqual((self.calls, A.STORE.diag["axiomUserTxNoLeg"]), ([], 1))
+        self.assertFalse([k for k in A.STORE.diag if k.startswith("axiomEvmReplacement")])
+        self.assertIsNone(leg["tSuccessPushMs"])
+
+    def test_solana_unchanged(self):
+        self.open([{"platform": "axiom", "chain": "solana", "rounds": 1}])
+        _, sig = TestAxiomSolana.tx()
+        self.clock += 500
+        self.frame(TestAxiomSolana.frame_obj(TestAxiomSolana, sig, "sell"))
+        self.assertEqual((self.calls, A.STORE.diag["axiomUserTxNoLeg"]), ([], 1))
+        self.assertFalse([k for k in A.STORE.diag if k.startswith("axiomEvmReplacement")])
+
+    def test_approve_leg_never_binds(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        appr, h_appr = _evm_type2_tx(56, 7, _APPROVE_DATA)
+        self.post("axiom-bnb-api", [appr])
+        appr_leg = next(x for x in self.legs() if x["txHash"] == h_appr)
+        self.clock += 500
+        self.lookup = self.ytx(7)
+        self.y_frame()
+        self.assertEqual((self.rdiag("NoLeg"), self.rdiag("Bound"), appr_leg["txHash"], appr_leg["tSuccessPushMs"]),
+                         (1, 0, h_appr, None))
+
+    def test_nothing_persisted(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 2}])
+        leg, x, raw = self.sell(7)
+        leg2, x2, raw2 = self.sell(9, key=_EVM_TEST_KEY2)
+        fields = A._rlp_decode(bytes.fromhex(raw[2:]), 1)[0]
+        r_hex, s_hex = fields[10].hex(), fields[11].hex()
+        self.clock += 500
+        answer = self.ytx(7)
+        self.lookup = answer
+        self.y_frame()
+        self.lookup = self.ytx(9, frm=self.OTHER_SENDER, hash="0x" + "e5" * 32)
+        self.y_frame(y="0x" + "e5" * 32, wallet=self.SENDER)  # wallet mismatch path
+        self.assertEqual((self.rdiag("Bound"), self.rdiag("WalletMismatch")), (1, 1))
+        A.STORE.mark_close(self.run)
+        dump = json.dumps([A.STORE.timeline(self.run, full=True), A.STORE.timeline(self.run),
+                           list(A.STORE.events[self.run]), dict(A.STORE.diag),
+                           {k: dict(v) for k, v in A.STORE.run_diag.items()},
+                           A.STORE.axiom_evm_replacements], default=str).lower()
+        for value in (self.SENDER, self.OTHER_SENDER, self.SENDER[2:], self.OTHER_SENDER[2:], raw[2:], raw2[2:],
+                      raw[-130:], r_hex, s_hex, answer["r"][2:], answer["s"][2:], answer["input"][10:],
+                      _SELL_DATA.hex(), self.ROUTER[2:], self.USER, self.PAIR, self.TOKEN, self.COOKIE):
+            self.assertNotIn(value.lower(), dump)
+        for x_ in (leg, leg2):
+            self.assertFalse({"_recover", "_axiomEvmRecover", "_axiomEvmFrom", "r", "s", "raw", "rawTx"} & set(x_))
+        self.assertEqual(set(A.STORE.timeline(self.run, full=True)["legs"][0]) & {"_axiomEvmRecover", "_axiomEvmTo"},
+                         set())
 
 
 class TestAxiomSolanaEvidenceKeys(unittest.TestCase):

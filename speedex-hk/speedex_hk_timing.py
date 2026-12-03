@@ -108,6 +108,9 @@ fomo.md + tests/classify-ws.test.mjs 等夹具——改规则同步改本注释�
           (v10.38) EVM success = cluster*.axiom.trade room bnb-v2|user-tx:<id> / rh-v2|user-tx:<id>,
           content[0] == the order leg's exact (chainId, hash) (token/wallet shape only); order legs
           poll the exact-hash receipt from the send (HK-L3′).
+          (v10.41) BSC sell whose page-signed tx X was replaced on chain by Y (same sender/nonce/to):
+          the Y frame binds X's order leg after an eth_getTransactionByHash(Y) proof + recovered-sender
+          match (evidence.axiomEvmReplacement; hkL3Ms null).
 
 成功判定统一锚纪律：成功状态/hash/id 必须与「请求/响应建立的
 独立锚」（leg._anchor：响应抽取 id、binance 请求体 clientOrderId、fomo 页面出站
@@ -395,7 +398,19 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # pulled then read vantage 'unknown-proxy' and EU dropped the batch's push timing (hk-clock-unverified, 3 of ~230
 # November batches). The background refresh now forces a lookup every TTL/2 and retries every 30 s after a failure.
 # The read path is unchanged: only a cache younger than the TTL yields a vantage; empty/expired → 'unknown-proxy'.
-ADDON_VERSION = "2026.12.01-vantage-refresh-v10.40"
+# v10.41 (2026-12-03): Axiom BSC sells — Axiom's backend lands a different tx Y (same sender, nonce N and router `to`)
+# instead of the page-signed X, so X's order leg timed out and the bnb-v2 user-tx frame for Y counted
+# axiomUserTxNoLeg. A sell frame for Y with no hash match on chainId 56 now starts one off-hook resolver:
+# eth_getTransactionByHash(Y) on the BSC receipt RPCs must return hash Y, type 2, chainId 56, a block, from and
+# nonce; the frame wallet must equal Y.from; exactly one open axiom-evm-send order leg must have that chainId and
+# nonce, the same signed `to` and the same sender (secp256k1-recovered from X lazily, only in that resolver after
+# its lookup — never at the send/click; X's recovery material is a private in-memory leg field until bind or window
+# freeze), with no success/receipt yet and the frame at/after its send inside its window. The bound leg
+# reports txHash Y, success from the first Y frame (correlation user-tx-room+same-nonce-replacement), the receipt
+# of Y (the poller switches, deadline ≥ now + 30 s), evidence.axiomEvmReplacement {signedTxHash X, txHash Y,
+# chainId, nonce} and hkL3Ms null (Y's poll starts after our lookup). Exact-hash adoption, buys, Robinhood,
+# Solana and every other leg are unchanged; schemaVersion unchanged. No wallet, r/s, raw tx or calldata kept.
+ADDON_VERSION = "2026.12.03-axiom-evm-replacement-v10.41"
 # 实例身份——启动时间+pid+短随机；热重载后新旧模块实例 id 不同
 INSTANCE_ID = f"{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
@@ -502,6 +517,122 @@ def _evm_raw_tx_hash(raw_hex):
     if len(raw) < 16:
         return None
     return "0x" + _keccak256(raw).hex()
+
+
+# ── v10.41 secp256k1 public-key recovery (pure Python, in memory only) ─────────
+# Recovers the sender of a signed type-2 tx so a same-nonce replacement can be bound to its order leg. Runs only in
+# a replacement resolver after its chain lookup (never at the send); the recovered address is compared, never kept.
+# Multiplication is in Jacobian coordinates (one inverse per scalar multiplication). The test suite signs its
+# synthetic txs with these same helpers (throwaway keys) and checks both y parities.
+_SECP_P = 2**256 - 2**32 - 977
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+           0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _secp_add(a, b):
+    """Affine point addition on secp256k1 (None = point at infinity)."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % _SECP_P == 0:
+        return None
+    if a == b:
+        lam = 3 * a[0] * a[0] * pow(2 * a[1], -1, _SECP_P) % _SECP_P
+    else:
+        lam = (b[1] - a[1]) * pow(b[0] - a[0], -1, _SECP_P) % _SECP_P
+    x = (lam * lam - a[0] - b[0]) % _SECP_P
+    return x, (lam * (a[0] - x) - a[1]) % _SECP_P
+
+
+def _secp_jac_double(pt):
+    """Jacobian doubling (a = 0); Z = 0 is infinity."""
+    x, y, z = pt
+    if z == 0 or y == 0:
+        return (0, 1, 0)
+    yy = y * y % _SECP_P
+    s = 4 * x * yy % _SECP_P
+    m = 3 * x * x % _SECP_P
+    x3 = (m * m - 2 * s) % _SECP_P
+    return x3, (m * (s - x3) - 8 * yy * yy) % _SECP_P, 2 * y * z % _SECP_P
+
+
+def _secp_jac_add(a, b):
+    """Jacobian addition; Z = 0 is infinity."""
+    if a[2] == 0:
+        return b
+    if b[2] == 0:
+        return a
+    z1z1, z2z2 = a[2] * a[2] % _SECP_P, b[2] * b[2] % _SECP_P
+    u1, u2 = a[0] * z2z2 % _SECP_P, b[0] * z1z1 % _SECP_P
+    s1, s2 = a[1] * b[2] * z2z2 % _SECP_P, b[1] * a[2] * z1z1 % _SECP_P
+    if u1 == u2:
+        return _secp_jac_double(a) if s1 == s2 else (0, 1, 0)
+    h, r = (u2 - u1) % _SECP_P, (s2 - s1) % _SECP_P
+    hh = h * h % _SECP_P
+    hhh = h * hh % _SECP_P
+    v = u1 * hh % _SECP_P
+    x3 = (r * r - hhh - 2 * v) % _SECP_P
+    return x3, (r * (v - x3) - s1 * hhh) % _SECP_P, h * a[2] * b[2] % _SECP_P
+
+
+def _secp_mul(k, pt=_SECP_G):
+    """Scalar multiplication k·pt (affine in/out, None = infinity); double-and-add in Jacobian coordinates, so
+    only one modular inverse at the end."""
+    if pt is None or k <= 0:
+        return None
+    acc, add = (0, 1, 0), (pt[0], pt[1], 1)
+    while k:
+        if k & 1:
+            acc = _secp_jac_add(acc, add)
+        add = _secp_jac_double(add)
+        k >>= 1
+    if acc[2] == 0:
+        return None
+    zi = pow(acc[2], -1, _SECP_P)
+    zi2 = zi * zi % _SECP_P
+    return acc[0] * zi2 % _SECP_P, acc[1] * zi2 * zi % _SECP_P
+
+
+def _rlp_encode(item):
+    """Minimal RLP encoder: int (canonical big-endian, 0 → empty string), bytes, or list of those."""
+    if isinstance(item, int):
+        item = item.to_bytes((item.bit_length() + 7) // 8, "big") if item else b""
+    if isinstance(item, (bytes, bytearray)):
+        item = bytes(item)
+        if len(item) == 1 and item[0] < 0x80:
+            return item
+        head, payload = 0x80, item
+    else:
+        head, payload = 0xC0, b"".join(_rlp_encode(x) for x in item)
+    if len(payload) < 56:
+        return bytes([head + len(payload)]) + payload
+    ln = len(payload).to_bytes((len(payload).bit_length() + 7) // 8, "big")
+    return bytes([head + 55 + len(ln)]) + ln + payload
+
+
+def _evm_recover_sender(sighash, y_parity, r, s):
+    """ECDSA public-key recovery → lowercase 0x sender address, or None.
+
+    sighash: 32-byte digest that was signed; y_parity 0/1; r, s ints with 1 ≤ r, s < n. R = (r, y) must be a
+    curve point (type-2 txs carry only yParity 0/1, so x = r; the r + n form is not used). In memory only."""
+    if not isinstance(sighash, (bytes, bytearray)) or len(sighash) != 32 or y_parity not in (0, 1):
+        return None
+    if type(r) is not int or type(s) is not int or not (1 <= r < _SECP_N and 1 <= s < _SECP_N):
+        return None
+    y2 = (pow(r, 3, _SECP_P) + 7) % _SECP_P
+    y = pow(y2, (_SECP_P + 1) // 4, _SECP_P)
+    if y * y % _SECP_P != y2:
+        return None
+    if y & 1 != y_parity:
+        y = _SECP_P - y
+    z = int.from_bytes(sighash, "big")
+    r_inv = pow(r, -1, _SECP_N)
+    q = _secp_add(_secp_mul((-z * r_inv) % _SECP_N), _secp_mul((s * r_inv) % _SECP_N, (r, y)))
+    if q is None:
+        return None
+    return "0x" + _keccak256(q[0].to_bytes(32, "big") + q[1].to_bytes(32, "big"))[-20:].hex()
 
 
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -1022,57 +1153,62 @@ def _axiom_user_tx_room(room):
 
 
 def _axiom_user_tx_item(obj):
-    """One decoded message → (None, key, side) or (reason, None, None); reason ∈ AXIOM_USER_TX_INVALID_REASONS.
+    """One decoded message → (None, key, side, wallet) or (reason, None, None, None); reason ∈
+    AXIOM_USER_TX_INVALID_REASONS.
 
     Solana {"room":"sol-v2|user-tx:<id 8-64 [0-9a-fA-F-]>","content":[sig, iso time, "buy"|"sell", pair, …]}:
     key = the base58 signature; the first four content items are checked, trailing items ignored.
     v10.38 EVM {"room":"bnb-v2|user-tx:<id>" | "rh-v2|user-tx:<id>","content":[0x hash, iso time, side, pair,
     token, wallet, …]}: key = (chainId, lowercase hash); the first six items are checked (token and wallet
     must be 0x+40-hex addresses).
-    The id, time, pair, token and wallet are shapes only and never leave this function."""
+    The id, time, pair and token are shapes only and never leave this function. v10.41: wallet = the EVM
+    content[5] lowercased (None for Solana), compared in memory by the same-nonce replacement bind only and
+    never stored; exact-hash adoption ignores it."""
     if not isinstance(obj, dict):
         if isinstance(obj, bool):
-            return "top-type-bool", None, None
+            return "top-type-bool", None, None, None
         if isinstance(obj, (int, float)):
-            return "top-type-num", None, None
+            return "top-type-num", None, None, None
         if isinstance(obj, str):
-            return "top-type-str", None, None
-        return "top-type-null", None, None
+            return "top-type-str", None, None, None
+        return "top-type-null", None, None, None
     chain_id = _axiom_user_tx_room(obj.get("room"))
     if chain_id is False:
-        return "room", None, None
+        return "room", None, None, None
     content = obj.get("content")
     if not isinstance(content, list):
-        return "content-type", None, None
+        return "content-type", None, None, None
     if len(content) < 4:
-        return f"content-len-{len(content)}", None, None
+        return f"content-len-{len(content)}", None, None, None
     sig, at, side, pair = content[:4]
     if chain_id is None:
         if not isinstance(sig, str) or _SOL_SIG_RE.fullmatch(sig) is None:
-            return "sig", None, None
+            return "sig", None, None, None
     elif not isinstance(sig, str) or _AXIOM_EVM_HASH_RE.fullmatch(sig) is None:
-        return "hash", None, None
+        return "hash", None, None, None
     if not isinstance(at, str):
-        return "at", None, None
+        return "at", None, None, None
     if side not in ("buy", "sell"):
-        return "side", None, None
+        return "side", None, None, None
     if not isinstance(pair, str):
-        return "pair", None, None
+        return "pair", None, None, None
     if chain_id is None:
-        return None, sig, side
+        return None, sig, side, None
     if len(content) < 6:
-        return f"content-len-{len(content)}", None, None
+        return f"content-len-{len(content)}", None, None, None
     token, wallet = content[4:6]
     if not isinstance(token, str) or _AXIOM_EVM_ADDR_RE.fullmatch(token) is None:
-        return "token", None, None
+        return "token", None, None, None
     if not isinstance(wallet, str) or _AXIOM_EVM_ADDR_RE.fullmatch(wallet) is None:
-        return "wallet", None, None
-    return None, (chain_id, sig.lower()), side
+        return "wallet", None, None, None
+    return None, (chain_id, sig.lower()), side, wallet.lower()
 
 
 def _axiom_user_tx_frame(payload, is_text=True):
-    """cluster*.axiom.trade server frame → (diag keys, [(key, side), …]); key = Solana signature (str) or, v10.38,
-    EVM (chainId, lowercase hash) tuple (see _axiom_user_tx_item).
+    """cluster*.axiom.trade server frame → (diag keys, [(key, side, wallet), …]); key = Solana signature (str) or,
+    v10.38, EVM (chainId, lowercase hash) tuple (see _axiom_user_tx_item). v10.41: wallet = the entry's lowercase
+    EVM wallet (None for Solana, and None when one (chainId, hash) carries two different wallets in the frame);
+    in memory only, used by the BSC same-nonce replacement bind, never by exact-hash adoption.
 
     Frames without "user-tx:" (public trades sol-v2|t:<mint>, prices, slots, blockhash, gas-prices,
     balance-updates-user) are skipped before any decode. The rest is decoded in memory as one JSON message, a
@@ -1119,23 +1255,28 @@ def _axiom_user_tx_frame(payload, is_text=True):
                 return invalid("not-json" if is_text else "binary")
     if batch is None:
         if not isinstance(obj, list):
-            reason, sig, side = _axiom_user_tx_item(obj)
-            return invalid(reason) if reason else (["axiomUserTx"], [(sig, side)])
+            reason, sig, side, wallet = _axiom_user_tx_item(obj)
+            return invalid(reason) if reason else (["axiomUserTx"], [(sig, side, wallet)])
         if len(obj) > AXIOM_USER_TX_BATCH_MAX:
             return invalid("batch-size")
         batch = obj
     first_reason = None
     sides = {}  # tx identity (Solana sig | EVM (chainId, hash)) → set of sides seen in this frame (frame order kept)
+    wallets = {}  # v10.41: tx identity → set of wallets seen with it in this frame (EVM; {None} for Solana)
     for item in batch:
         room = item.get("room") if isinstance(item, dict) else None
         if not isinstance(room, str) or "user-tx:" not in room:
             continue  # other rooms / non-message items in a batch are not user-tx evidence
-        reason, key, side = _axiom_user_tx_item(item)
+        reason, key, side, wallet = _axiom_user_tx_item(item)
         if reason:
             first_reason = first_reason or reason
             continue
         sides.setdefault(key, set()).add(side)
-    entries = [(key, next(iter(s))) for key, s in sides.items() if len(s) == 1]
+        wallets.setdefault(key, set()).add(wallet)
+    entries = [
+        (key, next(iter(s)), next(iter(wallets[key])) if len(wallets[key]) == 1 else None)
+        for key, s in sides.items() if len(s) == 1
+    ]
     keys = ["axiomUserTxAmbiguousSide"] * (len(sides) - len(entries))
     if entries:
         keys.append("axiomUserTx")
@@ -1233,6 +1374,25 @@ _AXIOM_EVM_RAW_RE = re.compile(r"0x(?:[0-9a-fA-F]{2}){16,131000}")
 AXIOM_EVM_UNPROVEN_REASONS = (
     "origin", "size", "body-shape", "tx-hex", "tx-type", "tx-rlp", "tx-sig", "chain-id", "route-chain",
 )
+# v10.41: Axiom's backend may land a different tx Y (same sender, nonce and router) instead of the page-signed X
+# (BSC sells since 2026-12-02). A sell user-tx frame for Y with no hash match is bound to X's order leg only after
+# eth_getTransactionByHash(Y) proves chain/type/block and the recovered sender, nonce and `to` of X match.
+AXIOM_EVM_REPLACEMENT_CHAIN_IDS = frozenset({56})
+AXIOM_EVM_REPLACEMENT_LOOKUP_TRIES = 5
+AXIOM_EVM_REPLACEMENT_LOOKUP_GAP_S = 0.8  # between tries (≈ 4 s in total), endpoints rotate
+AXIOM_EVM_REPLACEMENT_LOOKUP_TIMEOUT_S = 2.0
+AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN = 8
+AXIOM_EVM_REPLACEMENT_RECOVER_MAX = 4  # candidates whose sender one resolver may recover; more → Ambiguous
+AXIOM_EVM_REPLACEMENT_RECEIPT_EXTEND_S = 30.0
+AXIOM_EVM_REPLACEMENT_LOOKUP_REASONS = ("rpc-error", "not-found", "hash-mismatch", "shape")
+AXIOM_EVM_REPLACEMENT_CORRELATION = "same-chain+same-sender+same-nonce+same-to"
+AXIOM_EVM_REPLACEMENT_SUCCESS_CORRELATION = "user-tx-room+same-nonce-replacement"
+_HEX_QTY_RE = re.compile(r"0x[0-9a-fA-F]{1,64}")
+
+
+def _axiom_evm_spawn(fn, *args):
+    """v10.41: run fn(*args) off the mitmproxy hook in a short daemon thread (tests swap in a synchronous runner)."""
+    threading.Thread(target=fn, args=args, daemon=True).start()
 
 
 def _axiom_evm_send_route(host, path, method):
@@ -1254,12 +1414,16 @@ def _rlp_uint(b):
 
 
 def _axiom_evm_tx_facts(raw_hex):
-    """0x-hex signed EIP-1559 (type-2) tx → ({hash, chainId, chain, nonce, call}, None) or (None, reason).
+    """0x-hex signed EIP-1559 (type-2) tx → ({hash, chainId, chain, nonce, call, to, _recover}, None) or
+    (None, reason).
 
     In memory only. Fields [chainId, nonce, maxPriorityFee, maxFee, gas, to, value, data, accessList, yParity,
     r, s] must decode exactly (no trailing bytes, canonical scalars, to 0/20 bytes, yParity 0/1, r/s 1-32
     bytes and non-zero). chainId must be 56 or 4663. call = "approve" iff the signed calldata selector is
-    0x095ea7b3, else "other". r/s/calldata/raw are dropped here; the hash is keccak256(raw)."""
+    0x095ea7b3, else "other". The hash is keccak256(raw). v10.41: to = lowercase 0x address (None = contract
+    creation); _recover = (unsigned fields [0..8], yParity, r, s) for sender recovery
+    (_axiom_evm_recover_facts) — in memory only: kept as the private field _axiomEvmRecover of a new BSC order
+    leg until bind / window freeze / prune, never serialized, never in an event or log."""
     if not isinstance(raw_hex, str) or not _AXIOM_EVM_RAW_RE.fullmatch(raw_hex):
         return None, "tx-hex"
     raw = bytes.fromhex(raw_hex[2:])
@@ -1292,7 +1456,20 @@ def _axiom_evm_tx_facts(raw_hex):
         "chain": AXIOM_EVM_CHAIN_IDS[cid],
         "nonce": scalars[1],
         "call": "approve" if data[:4].hex() == _ERC20_APPROVE_SELECTOR[2:] else "other",
+        "to": "0x" + to.hex() if to else None,
+        "_recover": (fields[:9], 1 if y else 0, int.from_bytes(r, "big"), int.from_bytes(s, "big")),
     }, None
+
+
+def _axiom_evm_recover_facts(recover):
+    """v10.41: _recover material of _axiom_evm_tx_facts → sender address or None. The signing hash is
+    keccak256(0x02 ‖ rlp([chainId, nonce, tip, maxFee, gas, to, value, data, accessList]))."""
+    try:
+        unsigned, y_parity, r, s = recover
+        sighash = _keccak256(b"\x02" + _rlp_encode(unsigned))
+    except (TypeError, ValueError):
+        return None
+    return _evm_recover_sender(sighash, y_parity, r, s)
 
 
 def _axiom_evm_send_txs(transport, headers, body):
@@ -3972,6 +4149,9 @@ class Store:
         self.fomo_signs = {}
         # v10.33: per run, Axiom signatures that conflicted inside a send fanout (never get a leg).
         self.axiom_conflict_sigs = {}
+        # v10.41: per run {"started": n, "entries": {(chainId, hash): {state, t, sha, host, side}}} — same-nonce
+        # replacement lookups; the first frame's time/sha/host are frozen; no wallet is kept here.
+        self.axiom_evm_replacements = {}
 
     def _freeze_run_locked(self, run_id):
         """关窗即冻结——腿标 windowClosed（后续帧不更新、receipt 回写丢弃），
@@ -3986,6 +4166,7 @@ class Store:
             self.run_diag[run_id]["wsFrameNoLegMatch"] += 1
         for leg in self.legs.get(run_id, []):
             leg["windowClosed"] = True
+            leg.pop("_axiomEvmRecover", None)  # v10.41: recovery material lives only while the window is open
             if leg.get("pendingBind"):
                 leg["pendingBind"] = False
                 leg["unbound"] = True
@@ -3998,6 +4179,7 @@ class Store:
         self.fomo_preview_source.pop(run_id, None)
         self.fomo_signs.pop(run_id, None)
         self.axiom_conflict_sigs.pop(run_id, None)
+        self.axiom_evm_replacements.pop(run_id, None)
         for key in list(self.fomo_swaps):
             if key[0] == run_id:
                 self.fomo_swaps.pop(key, None)
@@ -4027,6 +4209,8 @@ class Store:
                 kept += 1
                 continue
             self.marks.pop(rid, None)
+            for leg in self.legs.get(rid, []):
+                leg.pop("_axiomEvmRecover", None)
             self.legs.pop(rid, None)
             self.events.pop(rid, None)
             self.overflow.pop(rid, None)
@@ -4034,6 +4218,7 @@ class Store:
             self.ws_buffer.pop(rid, None)  # 回收前窗口已 freeze（缓冲已弃），防御性清理
             self.fomo_signs.pop(rid, None)
             self.axiom_conflict_sigs.pop(rid, None)
+            self.axiom_evm_replacements.pop(rid, None)
             for p, leg in list(self.open_legs.items()):
                 if leg.get("runId") == rid:
                     del self.open_legs[p]
@@ -5700,18 +5885,32 @@ class Store:
         before-send / unknown signature → counted only. Returns the leg on adoption."""
         with self.lock:
             return self._observe_axiom_user_tx_locked(
-                lambda leg: leg.get("_axiomSig") == sig, sig, False, side, t_obs, frame_sha, host)
+                lambda leg: leg.get("_axiomSig") == sig, sig, False, side, t_obs, frame_sha, host)[0]
 
-    def observe_axiom_evm_user_tx(self, key, side, t_obs, frame_sha, host):
+    def observe_axiom_evm_user_tx(self, key, side, t_obs, frame_sha, host, wallet=None):
         """v10.38: a bnb-v2|rh-v2 user-tx entry (chainId, lowercase hash) is the platform success of the Axiom EVM
         order leg with that exact (chainId, hash) — never an approve leg. Same gates as Solana (open window,
-        at/after the send, first adoption frozen). Returns the leg on adoption, else None."""
+        at/after the send, first adoption frozen). Returns the leg on adoption, else None.
+
+        v10.41: a leg bound to a same-nonce replacement also matches its replacement key (later frames for it
+        count axiomUserTxRepeat). An entry that matched no leg by hash (not ambiguous/ineligible) on a chain in
+        AXIOM_EVM_REPLACEMENT_CHAIN_IDS with side "sell" records a pending replacement (first frame's time/sha/
+        host frozen) and starts one resolver off the hook (_axiom_evm_replacement_resolve). The wallet is only
+        handed to that resolver for the in-memory comparison; it is never stored."""
+        rid = None
         with self.lock:
-            return self._observe_axiom_user_tx_locked(
-                lambda leg: leg.get("_axiomEvmKey") == key, key[1], True, side, t_obs, frame_sha, host)
+            leg, verdict = self._observe_axiom_user_tx_locked(
+                lambda x: x.get("_axiomEvmKey") == key or x.get("_axiomEvmReplacementKey") == key,
+                key[1], True, side, t_obs, frame_sha, host)
+            if verdict == "no-leg" and key[0] in AXIOM_EVM_REPLACEMENT_CHAIN_IDS and side == "sell":
+                rid = self._axiom_evm_replacement_pending_locked(key, side, t_obs, frame_sha, host)
+        if rid is not None:
+            _axiom_evm_spawn(_axiom_evm_replacement_resolve, self, rid, key, wallet, _jsonrpc)
+        return leg
 
     def _observe_axiom_user_tx_locked(self, match, tx_hash, order_only, side, t_obs, frame_sha, host):
-        """(lock held) Shared Axiom user-tx adoption (Solana and EVM). order_only: EVM — approve legs never bind."""
+        """(lock held) Shared Axiom user-tx adoption (Solana and EVM). order_only: EVM — approve legs never bind.
+        → (leg | None, verdict); verdict ∈ adopted | no-leg | ambiguous | ineligible | before-send | repeat."""
         rids = self._open_run_ids_locked(time.monotonic())
         rid0 = rids[0] if rids else None
         hits = [
@@ -5720,7 +5919,7 @@ class Store:
         ]
         if len(hits) != 1:
             self._axiom_diag_locked(rid0, "axiomUserTxNoLeg" if not hits else "axiomUserTxAmbiguous")
-            return None
+            return None, ("no-leg" if not hits else "ambiguous")
         leg = hits[0]
         rid = leg.get("runId")
         if (
@@ -5728,14 +5927,21 @@ class Store:
             or (order_only and leg.get("anchorRole") != "order")
         ):
             self._axiom_diag_locked(rid, "axiomUserTxLegIneligible")
-            return None
+            return None, "ineligible"
         t0 = leg.get("tOrderOutMs")
         if not isinstance(t0, (int, float)) or t_obs < t0:
             self._axiom_diag_locked(rid, "axiomUserTxBeforeSend")
-            return None
+            return None, "before-send"
         if leg.get("tSuccessPushMs") is not None:
             self._axiom_diag_locked(rid, "axiomUserTxRepeat")
-            return None
+            return None, "repeat"
+        self._axiom_diag_locked(rid, "axiomUserTxAdopted")
+        self._adopt_axiom_success_locked(leg, tx_hash, side, t_obs, frame_sha, host, "user-tx-room+send-sig")
+        return leg, "adopted"
+
+    def _adopt_axiom_success_locked(self, leg, tx_hash, side, t_obs, frame_sha, host, correlation):
+        """(lock held) Write an Axiom user-tx success onto leg — one shape for the exact-hash path and the v10.41
+        same-nonce replacement path (the caller has passed every gate; first adoption is frozen by the caller)."""
         leg["tSuccessPushMs"] = t_obs
         leg["wsSha"] = frame_sha
         leg["successAnchorKeys"] = ["txHash"]
@@ -5748,17 +5954,178 @@ class Store:
             "txHash": tx_hash,
             "txDigest": "-".join(digest[i:i+16] for i in range(0, 64, 16)),
             "matchedKeys": ["txHash"],
-            "correlation": "user-tx-room+send-sig",
+            "correlation": correlation,
             "observedAtMs": t_obs,
             "frameSha": frame_sha,
             "side": side if side in ("buy", "sell") else None,
         }
-        self._axiom_diag_locked(rid, "axiomUserTxAdopted")
-        self._add_event_locked(rid, {
+        self._add_event_locked(leg.get("runId"), {
             "t": t_obs, "tw": _wall_iso(), "kind": "ws_success", "platform": AXIOM_PLATFORM,
             "host": host, "sha": frame_sha,
         })
-        return leg
+
+    # ── v10.41 Axiom EVM same-nonce replacement ───────────────────────────────
+    def _axiom_evm_replacement_diag_locked(self, rid, key):
+        """Global + per-run counter; a run that is already pruned gets no per-run entry back."""
+        self._axiom_diag_locked(rid if rid in self.marks else None, key)
+
+    def _axiom_evm_replacement_pending_locked(self, key, side, t_obs, frame_sha, host):
+        """(lock held) Record / re-arm the pending replacement for (chainId, hash) in the newest open run → that
+        run id when a resolver must start, else None. Repeats dedupe while pending or bound
+        (axiomEvmReplacementDedup); at most AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN resolvers per run
+        (axiomEvmReplacementCapped). A failed lookup re-arms on a later frame, keeping the FIRST frame's
+        time/sha/host."""
+        rids = self._open_run_ids_locked(time.monotonic())
+        if not rids:
+            return None
+        rid = rids[0]
+        st = self.axiom_evm_replacements.setdefault(rid, {"started": 0, "entries": {}})
+        ent = st["entries"].get(key)
+        if ent is not None and ent["state"] in ("pending", "bound"):
+            self._axiom_diag_locked(rid, "axiomEvmReplacementDedup")
+            return None
+        if st["started"] >= AXIOM_EVM_REPLACEMENT_RESOLVERS_PER_RUN:
+            self._axiom_diag_locked(rid, "axiomEvmReplacementCapped")
+            return None
+        if ent is None:
+            ent = st["entries"][key] = {"t": t_obs, "sha": frame_sha, "host": host, "side": side}
+        ent["state"] = "pending"
+        st["started"] += 1
+        self._axiom_diag_locked(rid, "axiomEvmReplacementStarted")
+        return rid
+
+    def _axiom_evm_replacement_entry_locked(self, rid, key):
+        return ((self.axiom_evm_replacements.get(rid) or {}).get("entries") or {}).get(key)
+
+    def axiom_evm_replacement_failed(self, rid, key, reason):
+        """v10.41: the eth_getTransactionByHash proof failed → axiomEvmReplacementLookup.<reason>; no bind. The
+        pending entry is re-armable by a later frame (within the per-run cap)."""
+        label = reason if reason in AXIOM_EVM_REPLACEMENT_LOOKUP_REASONS else "shape"
+        with self.lock:
+            ent = self._axiom_evm_replacement_entry_locked(rid, key)
+            if ent is not None and ent["state"] == "pending":
+                ent["state"] = "failed"
+            self._axiom_evm_replacement_diag_locked(rid, "axiomEvmReplacementLookup." + label)
+
+    def _axiom_evm_replacement_gate_locked(self, rid, key, wallet, ytx, open_rids):
+        """(lock held) Gates shared by the candidate pick and the bind → (entry, [candidate legs]) or (None, reason).
+
+        The pending entry's run is still open (WindowClosed); the frame wallet equals Y.from (WalletMismatch);
+        candidates are open-run Axiom legs with anchorRole order, orderRequestSource axiom-evm-send, recovery
+        material (BSC order legs), the same chainId and nonce as Y, signed `to` == Y.to, not dup / vetoed / closed,
+        no success, no receipt and no replacement yet."""
+        ent = self._axiom_evm_replacement_entry_locked(rid, key)
+        if ent is None or ent["state"] != "pending" or rid not in open_rids:
+            return None, "WindowClosed"
+        if wallet is None or wallet != ytx["from"]:
+            return None, "WalletMismatch"
+        chain_id = key[0]
+        return ent, [
+            leg for r in open_rids for leg in self.legs.get(r, [])
+            if leg.get("platform") == AXIOM_PLATFORM
+            and leg.get("anchorRole") == "order"
+            and leg.get("orderRequestSource") == AXIOM_EVM_SEND_SOURCE
+            and leg.get("_axiomEvmRecover") is not None
+            and (leg.get("_axiomEvmSend") or {}).get("chainId") == chain_id
+            and leg["_axiomEvmSend"].get("nonce") == ytx["nonce"]
+            and leg.get("_axiomEvmTo") == ytx["to"]
+            and not leg.get("dup") and not leg.get("_anchorVeto") and not leg.get("windowClosed")
+            and leg.get("tSuccessPushMs") is None and leg.get("successEvidence") is None
+            and leg.get("tReceiptMs") is None and leg.get("receipt") is None
+            and leg.get("_axiomEvmReplacementKey") is None
+            and leg.get("incomplete") in (None, "receipt poll timeout")
+        ]
+
+    def _axiom_evm_replacement_miss_locked(self, rid, key, reason):
+        """(lock held) A failed gate: the pending entry becomes re-armable, axiomEvmReplacement<reason> counted."""
+        ent = self._axiom_evm_replacement_entry_locked(rid, key)
+        if ent is not None and ent["state"] == "pending":
+            ent["state"] = "failed"
+        self._axiom_evm_replacement_diag_locked(rid, "axiomEvmReplacement" + reason)
+        return None
+
+    def axiom_evm_replacement_candidates(self, rid, key, wallet, ytx):
+        """v10.41: after a successful lookup, pick the legs whose sender must be recovered → [(leg, recovery
+        material)] (1..AXIOM_EVM_REPLACEMENT_RECOVER_MAX), or None with the miss counted (WindowClosed /
+        WalletMismatch / NoLeg / Ambiguous). The material is copied out so recovery runs outside the lock."""
+        with self.lock:
+            ent, cands = self._axiom_evm_replacement_gate_locked(
+                rid, key, wallet, ytx, self._open_run_ids_locked(time.monotonic()))
+            if ent is None:
+                return self._axiom_evm_replacement_miss_locked(rid, key, cands)
+            if not cands:
+                return self._axiom_evm_replacement_miss_locked(rid, key, "NoLeg")
+            if len(cands) > AXIOM_EVM_REPLACEMENT_RECOVER_MAX:
+                return self._axiom_evm_replacement_miss_locked(rid, key, "Ambiguous")
+            return [(leg, leg["_axiomEvmRecover"]) for leg in cands]
+
+    def bind_axiom_evm_replacement(self, rid, key, wallet, ytx, senders):
+        """v10.41: bind a proven replacement Y = key (chainId, hash) — ytx {from, nonce, to} from the chain — to the
+        one Axiom EVM order leg it replaces. senders = [(candidate leg, sender recovered outside the lock | None)].
+        → (leg, receipt hash to poll | None) on bind, else (None, None).
+
+        Every gate is re-checked under the lock (state may have changed during recovery; each failure counts
+        axiomEvmReplacement<Reason> and binds nothing): _axiom_evm_replacement_gate_locked (WindowClosed /
+        WalletMismatch); a candidate that was not part of the recovery → Ambiguous; exactly one candidate whose
+        recovered sender == Y.from (== the frame wallet), else Ambiguous (several), SenderUnproven (none, and a
+        recovery returned None) or NoLeg (none); the frozen frame time is at/after its send (BeforeSend) and inside
+        its run window (WindowClosed). On bind: txHash = Y, _axiomEvmKey (X) and _anchor stay,
+        _axiomEvmReplacementKey = Y, the recovery material is dropped, success adopted with the frozen frame
+        (correlation user-tx-room+same-nonce-replacement), the receipt poll switches to Y with its deadline extended
+        to ≥ now + AXIOM_EVM_REPLACEMENT_RECEIPT_EXTEND_S."""
+        restart = None
+        with self.lock:
+            now = time.monotonic()
+            ent, cands = self._axiom_evm_replacement_gate_locked(rid, key, wallet, ytx, self._open_run_ids_locked(now))
+
+            def miss(reason):
+                self._axiom_evm_replacement_miss_locked(rid, key, reason)
+                return None, None
+
+            if ent is None:
+                return miss(cands)
+            recovered = []
+            for leg in cands:
+                hit = next((s for x, s in senders if x is leg), Ellipsis)
+                if hit is Ellipsis:
+                    return miss("Ambiguous")  # a candidate appeared after the pick: not proven unique
+                recovered.append((leg, hit))
+            matched = [leg for leg, sender in recovered if sender == ytx["from"]]
+            if len(matched) != 1:
+                if matched:
+                    return miss("Ambiguous")
+                return miss("SenderUnproven" if any(sender is None for _, sender in recovered) else "NoLeg")
+            leg = matched[0]
+            t_obs = ent["t"]
+            t0 = leg.get("tOrderOutMs")
+            if not isinstance(t0, (int, float)) or t_obs < t0:
+                return miss("BeforeSend")
+            mark = self.marks.get(leg.get("runId")) or {}
+            if mark.get("closed") is not None or not isinstance(mark.get("opened"), (int, float)) \
+                    or t_obs < mark["opened"] * 1000:
+                return miss("WindowClosed")
+            chain_id, y_hash = key
+            leg.pop("_axiomEvmRecover", None)
+            leg["txHash"] = y_hash
+            leg["_axiomEvmReplacementKey"] = key
+            leg["_axiomEvmReplacement"] = {
+                "signedTxHash": leg["_axiomEvmKey"][1], "txHash": y_hash, "chainId": chain_id, "nonce": ytx["nonce"],
+            }
+            self._adopt_axiom_success_locked(
+                leg, y_hash, ent["side"], t_obs, ent["sha"], ent["host"], AXIOM_EVM_REPLACEMENT_SUCCESS_CORRELATION)
+            ent["state"] = "bound"
+            # The live poller picks this up on its next round (or atomically at its deadline, _receipt_poll_finish);
+            # a poller that already ended (timeout) or never started is restarted on Y below.
+            leg["_receiptSwitch"] = {"txHash": y_hash, "deadline": now + AXIOM_EVM_REPLACEMENT_RECEIPT_EXTEND_S}
+            if leg.get("incomplete") == "receipt poll timeout":
+                leg["incomplete"] = None
+                leg["receiptPolling"] = False
+                restart = leg
+            elif not leg.get("receiptPolling"):
+                restart = leg
+            self._axiom_evm_replacement_diag_locked(rid, "axiomEvmReplacementBound")
+        h = self.claim_receipt_poll(restart) if restart is not None else None
+        return leg, h
 
     # ── v10.36 Axiom EVM ──────────────────────────────────────────────────────
     def note_axiom_evm_send_unproven(self, window, transport, reason, t_obs):
@@ -5833,6 +6200,13 @@ class Store:
                 "chainId": facts["chainId"], "nonce": facts["nonce"], "call": facts["call"],
                 "firstTransport": transport, "transports": {transport: 1}, "fanout": 1,
             }
+            if facts["chainId"] in AXIOM_EVM_REPLACEMENT_CHAIN_IDS and leg["anchorRole"] == "order":
+                # v10.41 (private, in memory, never serialized): signed `to` + the recovery material (unsigned
+                # fields, yParity, r, s). The sender is recovered lazily, only by a same-nonce replacement resolver
+                # after its chain lookup — never at the send. The material is dropped on bind and when the window
+                # freezes (close / TTL / superseded) or the run is pruned.
+                leg["_axiomEvmTo"] = facts.get("to")
+                leg["_axiomEvmRecover"] = facts.get("_recover")
             self._axiom_diag_locked(rid, "axiomEvmSendLeg" if facts["call"] != "approve" else "axiomEvmSendApproveLeg")
             return rid, leg, "new"
 
@@ -6234,6 +6608,7 @@ class Store:
             legs = []
             for x in self.legs.get(run_id, []):
                 c = dict(x)
+                c.pop("_axiomEvmRecover", None)  # v10.41: recovery material never leaves the leg (not serialized)
                 # r8：dup 归并目标以 formal 腿的 orderFlowId 输出（不暴露内部引用）
                 formal = x.get("_dupOf")
                 c["_mergedIntoFlowId"] = (
@@ -6397,7 +6772,9 @@ class Store:
                     "tReceiptMs": x.get("tReceiptMs"),
                     # 否决腿合格指标 null + 撤销值入诊断键
                     "hkL1aMs": (None if vetoed or unresolved_send else l1a),
-                    "hkL3Ms": (None if vetoed or unresolved_send else l3),
+                    # v10.41: a same-nonce-replacement leg polls Y only after its success frame + lookup, so
+                    # its receipt delta would time our own lookup → hkL3Ms null (tReceiptMs/receipt kept).
+                    "hkL3Ms": (None if vetoed or unresolved_send or x.get("_axiomEvmReplacement") else l3),
                     "anchorVeto": vetoed,
                     "hkL1aMsVetoed": (l1a if vetoed else None),
                     "hkL3MsVetoed": (l3 if vetoed else None),
@@ -6467,6 +6844,18 @@ class Store:
                             "transports": dict(x["_axiomEvmSend"]["transports"]),
                             "fanout": x["_axiomEvmSend"]["fanout"],
                         }} if x.get("_axiomEvmSend") else {}),
+                        # v10.41: the leg's signed tx X was replaced on chain by Y (same chain, sender, nonce, to);
+                        # txHash/success/receipt are Y's. Hashes formatted like txHash; never the sender.
+                        **({"axiomEvmReplacement": {
+                            "version": 1,
+                            "signedTxHash": (x["_axiomEvmReplacement"]["signedTxHash"] if full
+                                             else _short_hash(x["_axiomEvmReplacement"]["signedTxHash"])),
+                            "txHash": (x["_axiomEvmReplacement"]["txHash"] if full
+                                       else _short_hash(x["_axiomEvmReplacement"]["txHash"])),
+                            "chainId": x["_axiomEvmReplacement"]["chainId"],
+                            "nonce": x["_axiomEvmReplacement"]["nonce"],
+                            "correlation": AXIOM_EVM_REPLACEMENT_CORRELATION,
+                        }} if x.get("_axiomEvmReplacement") else {}),
                     },
                     "incomplete": incomplete,
                     "atWall": at_wall,
@@ -6859,7 +7248,18 @@ def _poll_receipt(run_id, leg_ref, chain, tx_hash, jsonrpc=None):
     deadline = t0 + RECEIPT_POLL_TIMEOUT_S
     state = {c: {"rpcs": _receipt_rpcs(CHAINS[c]), "idx": 0, "misses": 0} for c in candidates}
     errors, consecutive_errors, last_error = 0, 0, None
-    while time.monotonic() < deadline:
+    while True:
+        # v10.41: a same-nonce replacement bound to this leg (Store.bind_axiom_evm_replacement) switches the poll
+        # to the replacement hash, deadline ≥ bind + AXIOM_EVM_REPLACEMENT_RECEIPT_EXTEND_S; identity checks
+        # below then pin that hash. No switch → unchanged behaviour.
+        sw = leg_ref.get("_receiptSwitch")
+        if sw and sw["txHash"] != tx_hash:
+            tx_hash, deadline = sw["txHash"], max(deadline, sw["deadline"])
+        if time.monotonic() >= deadline:
+            sw = _receipt_poll_finish(leg_ref, tx_hash, "receipt poll timeout")
+            if sw is None:
+                break
+            tx_hash, deadline = sw["txHash"], max(deadline, sw["deadline"])
         round_error = False
         for cand in candidates:
             spec = CHAINS[cand]
@@ -6954,7 +7354,83 @@ def _poll_receipt(run_id, leg_ref, chain, tx_hash, jsonrpc=None):
             f"[speedex_hk_timing] receipt poll timeout chain={','.join(candidates)} errors={errors} last={last_error}",
             file=sys.stderr,
         )
-    _settle_incomplete(leg_ref, "receipt poll timeout")
+
+
+def _receipt_poll_finish(leg_ref, tx_hash, why):
+    """Poller deadline: under STORE.lock either pick up a receipt switch to another hash (v10.41 same-nonce
+    replacement bound after the poller's last check) → the switch, or settle `why` → None. Atomic, so a bind
+    can never land between the poller's last look and its timeout write."""
+    with STORE.lock:
+        sw = leg_ref.get("_receiptSwitch")
+        if sw and sw["txHash"] != tx_hash and not leg_ref.get("windowClosed"):
+            return sw
+        _settle_incomplete_locked(leg_ref, why)
+    return None
+
+
+# ── v10.41 Axiom EVM same-nonce replacement (off-hook workers) ────────────────
+def _hex_qty(v):
+    return int(v, 16) if isinstance(v, str) and _HEX_QTY_RE.fullmatch(v) else None
+
+
+def _axiom_evm_replacement_tx(r, chain_id, tx_hash):
+    """eth_getTransactionByHash result → (None, {from, nonce, to}) or (reason, None). Requires hash == tx_hash,
+    type 0x2, the chainId, a non-null blockNumber, from and nonce (to = address or null)."""
+    if r is None:
+        return "not-found", None
+    if not isinstance(r, dict):
+        return "shape", None
+    h = r.get("hash")
+    if not isinstance(h, str) or h.lower() != tx_hash:
+        return "hash-mismatch", None
+    frm, to, nonce = r.get("from"), r.get("to"), _hex_qty(r.get("nonce"))
+    if (
+        _hex_qty(r.get("type")) != 2
+        or _hex_qty(r.get("chainId")) != chain_id
+        or _hex_qty(r.get("blockNumber")) is None
+        or nonce is None
+        or not isinstance(frm, str) or not _AXIOM_EVM_ADDR_RE.fullmatch(frm)
+        or not (to is None or (isinstance(to, str) and _AXIOM_EVM_ADDR_RE.fullmatch(to)))
+    ):
+        return "shape", None
+    return None, {"from": frm.lower(), "nonce": nonce, "to": to.lower() if to else None}
+
+
+def _axiom_evm_replacement_resolve(store, rid, key, wallet, rpc):
+    """Resolver for one pending replacement (chainId, Y): eth_getTransactionByHash(Y) on the chain's receipt RPC
+    list (AXIOM_EVM_REPLACEMENT_LOOKUP_TRIES tries, endpoints rotate, AXIOM_EVM_REPLACEMENT_LOOKUP_GAP_S apart),
+    then Store.axiom_evm_replacement_candidates (≤ AXIOM_EVM_REPLACEMENT_RECOVER_MAX legs, material copied out
+    under the lock), the candidates' senders recovered here outside the lock (the only place recovery runs), and
+    Store.bind_axiom_evm_replacement, which re-checks every gate. A bind that needs a (re)started receipt poll
+    gets it here. Nothing from the lookup is stored except what the bind writes (Y, nonce); senders and the
+    frame wallet are compared, never kept."""
+    chain_id, tx_hash = key
+    spec = CHAINS[AXIOM_EVM_CHAIN_IDS[chain_id]]
+    rpcs = _receipt_rpcs(spec)
+    reason, ytx = "rpc-error", None
+    for i in range(AXIOM_EVM_REPLACEMENT_LOOKUP_TRIES):
+        if i:
+            time.sleep(AXIOM_EVM_REPLACEMENT_LOOKUP_GAP_S)
+        try:
+            r = rpc(rpcs[i % len(rpcs)], "eth_getTransactionByHash", [tx_hash],
+                    timeout=AXIOM_EVM_REPLACEMENT_LOOKUP_TIMEOUT_S)
+        except Exception:
+            reason = "rpc-error"
+            continue
+        reason, ytx = _axiom_evm_replacement_tx(r, chain_id, tx_hash)
+        if ytx is not None:
+            break
+    if ytx is None:
+        store.axiom_evm_replacement_failed(rid, key, reason)
+        return
+    picked = store.axiom_evm_replacement_candidates(rid, key, wallet, ytx)
+    if not picked:
+        return
+    senders = [(leg, _axiom_evm_recover_facts(material)) for leg, material in picked]
+    picked = None
+    leg, h = store.bind_axiom_evm_replacement(rid, key, wallet, ytx, senders)
+    if leg is not None and h:
+        _axiom_evm_spawn(_poll_receipt, leg.get("runId"), leg, leg.get("chain"), h, rpc)
 
 
 def _settle_receipt(leg_ref, receipt):
@@ -7005,35 +7481,40 @@ def _settle_receipt(leg_ref, receipt):
 
 def _settle_incomplete(leg_ref, why):
     with STORE.lock:
-        if leg_ref.get("dup") and leg_ref.get("chain") is None:
-            # The earlier alias was polling to establish its own chain. A failed
-            # probe cannot establish that chain, so it cannot fail the formal
-            # request either. Keep its diagnostic and one-poller latch locally.
-            if leg_ref.get("windowClosed"):
-                leg_ref["receiptPolling"] = False
-            elif leg_ref.get("tReceiptMs") is None and not leg_ref.get("incomplete"):
-                leg_ref["incomplete"] = why
-            return
-        # 与 _settle_receipt 同律——dup 腿/旧 formal 的在飞 poller
-        # 失败回写经 dup→formal 链重定向（receipt 路径归落定腿）。闩锁纪律：
-        # 落定腿闩锁保持（「每腿至多一个 poller」——incomplete 落定后不起
-        # 第二 poller）；leg_ref 重定向后释放。闩锁+incomplete/receipt 必居其一，
-        # run 不被 retention pin 死。
-        leg = leg_ref
-        hops = 0
-        while leg.get("dup") and isinstance(leg.get("_dupOf"), dict) and hops < 8:
-            leg = leg["_dupOf"]
-            hops += 1
-        if leg is not leg_ref:
+        _settle_incomplete_locked(leg_ref, why)
+
+
+def _settle_incomplete_locked(leg_ref, why):
+    """(STORE.lock held) _settle_incomplete body."""
+    if leg_ref.get("dup") and leg_ref.get("chain") is None:
+        # The earlier alias was polling to establish its own chain. A failed
+        # probe cannot establish that chain, so it cannot fail the formal
+        # request either. Keep its diagnostic and one-poller latch locally.
+        if leg_ref.get("windowClosed"):
             leg_ref["receiptPolling"] = False
-        if leg.get("windowClosed"):
-            # 关窗后的回写丢弃并释放闩锁（含重定向目标）
-            leg_ref["receiptPolling"] = False
-            leg["receiptPolling"] = False
-            return
-        # 已有 receipt（在飞第二 poller 先落定）或已有 incomplete → 不覆盖
-        if leg.get("tReceiptMs") is None and not leg.get("incomplete"):
-            leg["incomplete"] = why
+        elif leg_ref.get("tReceiptMs") is None and not leg_ref.get("incomplete"):
+            leg_ref["incomplete"] = why
+        return
+    # 与 _settle_receipt 同律——dup 腿/旧 formal 的在飞 poller
+    # 失败回写经 dup→formal 链重定向（receipt 路径归落定腿）。闩锁纪律：
+    # 落定腿闩锁保持（「每腿至多一个 poller」——incomplete 落定后不起
+    # 第二 poller）；leg_ref 重定向后释放。闩锁+incomplete/receipt 必居其一，
+    # run 不被 retention pin 死。
+    leg = leg_ref
+    hops = 0
+    while leg.get("dup") and isinstance(leg.get("_dupOf"), dict) and hops < 8:
+        leg = leg["_dupOf"]
+        hops += 1
+    if leg is not leg_ref:
+        leg_ref["receiptPolling"] = False
+    if leg.get("windowClosed"):
+        # 关窗后的回写丢弃并释放闩锁（含重定向目标）
+        leg_ref["receiptPolling"] = False
+        leg["receiptPolling"] = False
+        return
+    # 已有 receipt（在飞第二 poller 先落定）或已有 incomplete → 不覆盖
+    if leg.get("tReceiptMs") is None and not leg.get("incomplete"):
+        leg["incomplete"] = why
 
 
 def _classify_order(host, path, method):
@@ -7625,7 +8106,9 @@ class SpeedexHkTiming:
     def _handle_axiom_evm_send(flow, window, transport, host, path, t_obs, t_wall, t_wall_ms):
         """v10.36 Axiom EVM send (exact host + POST + path already matched). Head snapshot frozen at hook entry;
         the body is decoded in memory for hash/chainId/nonce/call class only (raw, r/s, headers dropped).
-        v10.38: a new order leg (not approve) starts the existing exact-hash EVM receipt poll (HK-L3′)."""
+        v10.38: a new order leg (not approve) starts the existing exact-hash EVM receipt poll (HK-L3′).
+        v10.41: a new BSC order leg keeps the recovery material as a private in-memory field; no recovery work
+        runs here (it runs only in a replacement resolver, after its chain lookup)."""
         head_snapshots = HEADS.snapshot(window[0], t_obs)
         body = _request_bytes(flow.request)
         status, txs, reason = _axiom_evm_send_txs(transport, getattr(flow.request, "headers", {}), body)
@@ -7653,6 +8136,7 @@ class SpeedexHkTiming:
                 "transport": transport,
             }
             rid, leg, verdict = STORE.axiom_evm_send_in_open_window(window, ev, facts, transport)
+            facts.pop("_recover", None)  # v10.41: kept only on a new BSC order leg (private), never recovered here
             if leg is not None and verdict == "new" and leg.get("anchorRole") == "order":
                 # Exact hash + chain known at the request: start the EVM receipt observation (HK-L3′).
                 h = STORE.claim_receipt_poll(leg)
@@ -8017,9 +8501,10 @@ class SpeedexHkTiming:
                     # v10.35: each distinct signature of the frame is tried against the send legs on its own
                     # (exact signature match; all gates per entry); same frame time t_obs for every entry.
                     # v10.38: EVM entries (tuple keys) bind by exact (chainId, hash) on the order leg.
-                    for key, side in entries:
+                    # v10.41: the EVM wallet goes only to a BSC sell's same-nonce replacement check (never stored).
+                    for key, side, wallet in entries:
                         if isinstance(key, tuple):
-                            STORE.observe_axiom_evm_user_tx(key, side, t_obs, frame_sha, host)
+                            STORE.observe_axiom_evm_user_tx(key, side, t_obs, frame_sha, host, wallet)
                         else:
                             STORE.observe_axiom_user_tx(key, side, t_obs, frame_sha, host)
             return
