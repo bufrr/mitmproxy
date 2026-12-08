@@ -410,7 +410,47 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # of Y (the poller switches, deadline ≥ now + 30 s), evidence.axiomEvmReplacement {signedTxHash X, txHash Y,
 # chainId, nonce} and hkL3Ms null (Y's poll starts after our lookup). Exact-hash adoption, buys, Robinhood,
 # Solana and every other leg are unchanged; schemaVersion unchanged. No wallet, r/s, raw tx or calldata kept.
-ADDON_VERSION = "2026.12.03-axiom-evm-replacement-v10.41"
+# v10.42 (2026-12-08): data-plane RTT echo for EU's per-round proxy RTT probe R (speedex plugin.md §16, press-to-toast
+# E2E_adj). A plain-HTTP absolute-form `GET http://rtt-ping.speedex.invalid/rtt-ping` sent through this proxy (after
+# proxyauth, which still answers 407 first) is answered in `requestheaders` with an empty 200 + `x-speedex-rtt: v1`:
+# no upstream connection or DNS, no capture window, no Store/run/leg/event write, no timing record; only the global
+# diag counter rttPingServed counts it and /health advertises rttPing. Any other method/scheme/host/path, a request
+# body, CONNECT or an HTTPS flow is untouched. Collection, parsing, correlation and adoption are unchanged;
+# schemaVersion unchanged.
+ADDON_VERSION = "2026.12.08-rtt-ping-v10.42"
+RTT_PING_HOST = "rtt-ping.speedex.invalid"
+RTT_PING_PATH = "/rtt-ping"
+RTT_PING_MARKER = "v1"
+_RTT_PING_FLAG = "speedex_rtt_ping"
+
+
+def _is_rtt_ping(flow):
+    """Exact match only: GET, http scheme, authority and Host both the reserved .invalid name, the path, no body."""
+    req = getattr(flow, "request", None)
+    if req is None or getattr(flow, "websocket", None) is not None:
+        return False
+    if str(getattr(req, "method", "") or "") != "GET" or getattr(req, "scheme", None) != "http":
+        return False
+    host = str(getattr(req, "host", "") or "").lower()
+    if host != RTT_PING_HOST or str(getattr(req, "pretty_host", "") or "").lower() != RTT_PING_HOST:
+        return False
+    if str(getattr(req, "path", "") or "") != RTT_PING_PATH:
+        return False
+    headers = getattr(req, "headers", None)
+    try:
+        if headers is not None and (headers.get("transfer-encoding") or (headers.get("content-length") or "0") != "0"):
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _rtt_ping_response():
+    from mitmproxy import http as _mhttp  # mitmproxy 运行期提供；离线单测替换本函数
+
+    return _mhttp.Response.make(
+        200, b"", {"x-speedex-rtt": RTT_PING_MARKER, "cache-control": "no-store", "connection": "keep-alive"}
+    )
 # 实例身份——启动时间+pid+短随机；热重载后新旧模块实例 id 不同
 INSTANCE_ID = f"{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
@@ -7852,7 +7892,21 @@ class SpeedexHkTiming:
             target=_egress_refresh_loop, args=(_EGRESS_REFRESH_EPOCH,), daemon=True
         ).start()
 
+    def requestheaders(self, flow):
+        # v10.42：/rtt-ping 数据面回声——在读请求体前、上游连接前直接应答（proxyauth 已先行校验）
+        if getattr(flow, "response", None) is not None or not _is_rtt_ping(flow):
+            return
+        try:
+            flow.response = _rtt_ping_response()
+        except Exception:
+            return  # 无法构造应答 → 原样放行（EU 判 addon-unsupported）
+        flow.metadata[_RTT_PING_FLAG] = True
+        with STORE.lock:
+            STORE.diag["rttPingServed"] += 1
+
     def request(self, flow):
+        if flow.metadata.get(_RTT_PING_FLAG):
+            return  # v10.42 回声请求：不计 seenReq、不开窗、不写 Store
         SpeedexHkTiming.seen_req += 1
         # hook 入口立即冻结 observer 时间戳——tOrderOut* 语义是
         # request-observed（代理观察到请求的时刻；不宣称物理离站），解析后只引用冻结值。
@@ -8154,6 +8208,8 @@ class SpeedexHkTiming:
             flow.metadata["speedex_axiom_send"] = {"transport": transport}
 
     def response(self, flow):
+        if flow.metadata.get(_RTT_PING_FLAG):
+            return  # v10.42 回声应答：无采集
         t_obs = _mono_ms()  # hook 入口冻结（同 request 侧）
         relay_host = _ws_raw_relay_host(flow)
         if relay_host:
@@ -9050,6 +9106,8 @@ class _Ctrl(BaseHTTPRequestHandler):
                 # 采集/解密身份（实际生效 allow_hosts + 来源 + 控制面
                 # 端口）——与 timeline 的 _collection_identity().captureIdentity 同源
                 "captureIdentity": _capture_identity(),
+                # v10.42 数据面 RTT 回声（EU 逐轮 R 探测；计数见 diag.rttPingServed）
+                "rttPing": {"host": RTT_PING_HOST, "path": RTT_PING_PATH, "marker": RTT_PING_MARKER},
             }
             # 接管自旧实例且其已知 run 未交接——如实暴露丢弃事实
             tk = reg.get("takeover")

@@ -1397,6 +1397,125 @@ class TestR18R29ControlPlane(unittest.TestCase):
         self.assertEqual((code, body["ok"]), (200, True))
 
 
+# ── v10.42：/rtt-ping 数据面回声（EU 逐轮代理 RTT 探测 R）──
+
+
+def _mitmproxy_http():
+    try:
+        from mitmproxy import http as mhttp  # noqa: F401
+
+        return mhttp
+    except Exception:
+        return None
+
+
+class TestRttPing(unittest.TestCase):
+    """Exact GET http://rtt-ping.speedex.invalid/rtt-ping is answered in requestheaders; nothing else changes."""
+
+    def setUp(self):
+        fresh()
+        self._orig = A._rtt_ping_response
+        self.made = []
+
+        def make():
+            r = types.SimpleNamespace(status_code=200, marker=A.RTT_PING_MARKER)
+            self.made.append(r)
+            return r
+
+        A._rtt_ping_response = make
+
+    def tearDown(self):
+        A._rtt_ping_response = self._orig
+
+    def _ping(self, host=None, path=None, method="GET", headers=None, scheme="http", authority=None):
+        f = FakeFlow(host or A.RTT_PING_HOST, path or A.RTT_PING_PATH, method, headers=headers)
+        f.response = None  # mitmproxy: no response at requestheaders unless proxyauth/another addon set one
+        f.request.scheme = scheme
+        f.request.host = authority or A.RTT_PING_HOST
+        return f
+
+    def test_exact_ping_answered_without_collection(self):
+        addon = A.SpeedexHkTiming()
+        seen = A.SpeedexHkTiming.seen_req
+        # an open capture window must not catch the ping either
+        code, _ = _http_json("POST", "http://127.0.0.1:8072/mark", {"runId": "rtt-run"})
+        self.assertEqual(code, 200)
+        self.assertIsNotNone(A.STORE.capture_window(A._mono_ms()), "window open")
+        count = lambda d: sum(len(v) for v in d.values())  # noqa: E731
+        marks, legs, events = len(A.STORE.marks), count(A.STORE.legs), count(A.STORE.events)
+        diag0 = {k: v for k, v in A.STORE.diag.items() if v}
+        f = self._ping()
+        addon.requestheaders(f)
+        self.assertIs(f.response, self.made[0])
+        self.assertIs(f.metadata[A._RTT_PING_FLAG], True)
+        # mitmproxy still runs request/response for a script-set response: both return before any collection
+        addon.request(f)
+        addon.response(f)
+        self.assertEqual(A.SpeedexHkTiming.seen_req, seen, "seenReq not counted")
+        self.assertEqual((len(A.STORE.marks), count(A.STORE.legs), count(A.STORE.events)), (marks, legs, events))
+        self.assertEqual({k: v for k, v in A.STORE.diag.items() if v}, {**diag0, "rttPingServed": 1})
+        addon.requestheaders(self._ping())
+        self.assertEqual((len(self.made), A.STORE.diag["rttPingServed"]), (2, 2))
+
+    def test_everything_else_untouched(self):
+        addon = A.SpeedexHkTiming()
+        cases = {
+            "post": self._ping(method="POST"),
+            "head": self._ping(method="HEAD"),
+            "https": self._ping(scheme="https"),
+            "other-host": self._ping(host="example.com", authority="example.com"),
+            "authority-mismatch": self._ping(authority="example.com"),
+            "host-header-mismatch": self._ping(host="example.com"),
+            "query": self._ping(path=A.RTT_PING_PATH + "?x=1"),
+            "prefix": self._ping(path=A.RTT_PING_PATH + "x"),
+            "root": self._ping(path="/"),
+            "body": self._ping(headers={"content-length": "5"}),
+            "chunked": self._ping(headers={"transfer-encoding": "chunked"}),
+        }
+        ws = self._ping()
+        ws.websocket = types.SimpleNamespace(messages=[])
+        cases["websocket"] = ws
+        proxyauth = self._ping()
+        sentinel = object()
+        proxyauth.response = sentinel  # proxyauth answered 407 first
+        cases["response-already-set"] = proxyauth
+        for name, f in cases.items():
+            before = f.response
+            addon.requestheaders(f)
+            self.assertIs(f.response, before, name)
+            self.assertNotIn(A._RTT_PING_FLAG, f.metadata, name)
+        self.assertEqual((self.made, A.STORE.diag["rttPingServed"]), ([], 0))
+        self.assertIs(proxyauth.response, sentinel)
+
+    def test_response_build_failure_passes_through(self):
+        def boom():
+            raise RuntimeError("no mitmproxy")
+
+        A._rtt_ping_response = boom
+        f = self._ping()
+        A.SpeedexHkTiming().requestheaders(f)
+        self.assertIsNone(f.response)
+        self.assertNotIn(A._RTT_PING_FLAG, f.metadata)
+        self.assertEqual(A.STORE.diag["rttPingServed"], 0)
+
+    def test_health_advertises_and_counts(self):
+        A.SpeedexHkTiming().requestheaders(self._ping())
+        code, body = _http_json("GET", "http://127.0.0.1:8072/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
+        self.assertEqual(body["diag"]["rttPingServed"], 1)
+        self.assertTrue(body["addonVersion"].endswith("-v10.42"))
+
+    @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
+    def test_real_response_shape(self):
+        A._rtt_ping_response = self._orig
+        r = A._rtt_ping_response()
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("x-speedex-rtt"), "v1")
+        self.assertEqual(r.headers.get("content-length"), "0")
+        self.assertEqual(r.content, b"")
+
+
 # ── 控制面 _send 断连纪律（NR-16：journal 诊断最小化）──
 
 
@@ -7181,7 +7300,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.03-axiom-evm-replacement-v10.41")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.08-rtt-ping-v10.42")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11577,7 +11696,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.03-axiom-evm-replacement-v10.41")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.08-rtt-ping-v10.42")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12087,7 +12206,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.03-axiom-evm-replacement-v10.41")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.08-rtt-ping-v10.42")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──

@@ -9,7 +9,7 @@ speedex 主仓只保留消费侧 `scripts/lib/hk-timing-client.mjs` 等与部署
 
 | 文件 | 用途 |
 | --- | --- |
-| `speedex_hk_timing.py` | mitmproxy addon：下单/成功信号锚关联 + 链 receipt 轮询 + 控制面（`/mark` `/mark/close` `/timeline/<rid>` `/health` `/egress` `/latency`） |
+| `speedex_hk_timing.py` | mitmproxy addon：下单/成功信号锚关联 + 链 receipt 轮询 + 控制面（`/mark` `/mark/close` `/timeline/<rid>` `/health` `/egress` `/latency`）+ 数据面 RTT 回声（代理口 `GET http://rtt-ping.speedex.invalid/rtt-ping`，v10.42） |
 | `test_speedex_hk_timing.py` | addon 离线测试（合成 flow/frame 夹具）：`python3 test_speedex_hk_timing.py` |
 | `tests/` | 安装/单元行为测试（Node 22，`node --test tests/*.test.mjs`，21 项） |
 | `install.sh` | 幂等安装/受控重启（用法见文件头；实验实例 `SPEEDEX_HK_INSTANCE=experiment`） |
@@ -532,6 +532,31 @@ artifacts). Every other platform, Axiom buys, Axiom Robinhood and Axiom Solana a
 EU consumer: accept `-v10.41` in `axiomAddonSupported` and read `evidence.axiomEvmReplacement` (txHash is Y; X is
 `signedTxHash`). Register the new diag keys and the success correlation `user-tx-room+same-nonce-replacement`. Treat
 `hkL3Ms` null on such legs as by design (not missing).
+
+## 2026.12.08-rtt-ping-v10.42
+
+Data-plane RTT echo for EU's per-round proxy RTT probe R (speedex plugin.md §16, press-to-toast E2E_adj, stage 1
+display-only). Collection, parsing, correlation, adoption and `schemaVersion` are unchanged.
+
+- **Endpoint (proxy port, not the control plane)**: a plain-HTTP absolute-form `GET http://rtt-ping.speedex.invalid/rtt-ping`
+  sent through the proxy with the usual Basic proxy auth. mitmproxy's proxyauth still runs first (407 without valid
+  credentials). The `requestheaders` hook then answers with `200`, empty body, `content-length: 0`,
+  `x-speedex-rtt: v1`, `cache-control: no-store` — before any upstream connection or DNS (`.invalid` never resolves).
+  The request and response hooks return at once for that flow (metadata flag `speedex_rtt_ping`): no `seenReq`, no
+  capture window, no Store/run/leg/event write, no timing record.
+- **Exact match only**: method GET, scheme `http`, authority host and Host header both `rtt-ping.speedex.invalid`, path
+  exactly `/rtt-ping` (no query), no body (`content-length` absent or 0, no `transfer-encoding`), not a WebSocket, and
+  no response already set (e.g. proxyauth's 407). Anything else is untouched. If the response cannot be built the flow
+  passes through unchanged (EU then reports `addon-unsupported`).
+- **Observability**: `/health` gains `rttPing {host, path, marker}` and the global counter `diag.rttPingServed`.
+  `allow_hosts` does not apply (in regular mode mitmproxy ignores only TLS traffic); nothing is logged.
+- **Tests**: `TestRttPing` (answered without collection while a window is open, request/response early returns, the
+  counter; 13 non-matching shapes untouched including a proxyauth-set response; build failure passes through; `/health`
+  advertises and counts; the real `Response.make` shape when mitmproxy is importable).
+
+EU consumer: `scripts/lib/proxy-rtt.mjs` (one keep-alive socket per batch, 1 warm-up + 5 samples per barrier round,
+valid sample = 200 + `x-speedex-rtt: v1` + `content-length: 0` + empty body; 407 → `auth-rejected`, anything else →
+`addon-unsupported`) and the no-spend `scripts/proxy-rtt-check.mjs --proxy-id <id>`.
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
