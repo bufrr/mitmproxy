@@ -235,8 +235,8 @@ round trips). New platform `axiom`, `orderRequestSource="axiom-solana-send"`; `s
 and every other platform's behaviour are unchanged (no new `RULES` entry: Axiom has its own exact dispatch).
 
 - **Send anchor (request hook)**: Origin exactly `https://axiom.trade` and one of
-  - `POST api.axiom.trade/wo/batched-send-tx-v4`, ASCII body `0|0|<opaque prefix>:<base64 signed tx>` (exactly one tx;
-    prefix per v10.34 below);
+  - `POST api.axiom.trade/wo/batched-send-tx-v4`, ASCII body `<n>|<n>|<opaque prefix>:<base64 signed tx>` (exactly one tx;
+    leading numbers per v10.45, prefix per v10.34 below);
   - `POST <region>.lunar-lander.hellomoon.io/sendBatch-cors` for the 14 regions
     `lax nyc fra ams ash sgp tyo lon syd uae chi dal sea lit`, binary body = u16 big-endian length covering exactly
     the rest of the body + the raw tx.
@@ -284,11 +284,11 @@ Fixes two parser rejections found in the first funded Axiom batch through LA v10
 `axiomSendUnproven.axiom-api.body-shape` 2 (Hellomoon anchored and folded) and `axiomUserTxInvalid` 2 (both success frames
 seen, rejected → `hkL1aMs` null, `incomplete: no-success-observed`). Every other platform is unchanged.
 
-- **api.axiom.trade body prefix**: the live body is `0|0|<9-char prefix>:<1360-char base64 tx>`. The prefix is not base64
-  of 6 bytes and its alphabet is unknown, so it is an opaque bounded token `[^|:]{1,32}`. It is matched by shape only,
-  never decoded or kept. `0|0|` stays exact, exactly one `:` separates prefix and tx, the tx is strict base64 and must
-  pass the single-signer v1 check. Missing/over-long prefix, a second tx, non-base64 tx → `body-shape`; legacy/multi-signer
-  → `not-v1` / `not-single-signer`.
+- **api.axiom.trade body prefix**: the live body is `<n>|<n>|<9-char prefix>:<1360-char base64 tx>`. The prefix is not
+  base64 of 6 bytes and its alphabet is unknown, so it is an opaque bounded token `[^|:]{1,32}`. It is matched by shape
+  only, never decoded or kept. The two leading numbers follow v10.45, exactly one `:` separates prefix and tx, the tx is
+  strict base64 and must pass the single-signer v1 check. Missing/over-long prefix, a second tx, non-base64 tx →
+  `body-shape`; legacy/multi-signer → `not-v1` / `not-single-signer`.
 - **user-tx frame shapes**: mitmproxy hands every message as decompressed bytes (wsproto undoes permessage-deflate inside
   the connection; same code in mitmproxy 11.0.2 and 12.3.0), and the opcode stays visible. Accepted: one JSON message, a
   JSON array of messages or newline-delimited JSON (at most 32 items/lines each). In a batch only items whose `room` holds
@@ -624,6 +624,37 @@ of the preview, read the same before and after the widening, so a batch could no
   different digest and char count; local unit = production digest; canonical form pinned, options and env sources agree;
   empty list and unavailable; patterns beyond 16 and chars beyond 512 change the digest only; `/health` = timeline, key
   order, no env names); `TestR10CaptureIdentity` unavailable shape now includes the three `null` keys.
+
+## 2026.12.09-axiom-api-flags-v10.45
+
+Axiom Solana api send body with any two leading numbers. The `api.axiom.trade/wo/batched-send-tx-v4` body starts with two
+numbers: `0|0` when Axiom's MEV setting is `Off`, another pair when it is `Reduced` (the research account has been on
+`Reduced` since 2026-12-08; an LA funded batch on 2026-12-09 showed the other pair in 5 of 5 rounds, values not recorded).
+Up to v10.44 the addon required the literal `0|0|`, so under `Reduced` every api send counted
+`axiomSendUnproven.axiom-api.body-shape`: the order leg anchored on the Hellomoon fanout only (it follows the api send by
+0–1 ms), and a round whose page sent only the api request had no leg.
+
+- **Body (current)**: ASCII `<n>|<n>|<opaque prefix>:<base64 signed tx>`, pattern
+  `([0-9]{1,4})\|([0-9]{1,4})\|[^|:]{1,32}:([A-Za-z0-9+/]+={0,2})` (fullmatch). Each number is 1–4 ASCII digits
+  (`[0-9]`, not Python `\d`, so no Unicode digits; the body must also decode as ASCII). The numbers are not interpreted:
+  any pair derives the same signature as `0|0` for the same tx. 5+ digits, signs, empty, non-digit, Unicode digits or a
+  third number → `body-shape`. Same rule as the EU runner (`scripts/lib/axiom-send-body.mjs`).
+- **Diag** `axiomSendApiFlags.<a>|<b>`: every api send whose signature was derived, counted by its pair as integers
+  (`0012` → `12`, so at most `9999|9999`), in the global diag (`/health` `diag`) and, while the run captured at the request
+  hook is open, in that run's diag (timeline `diag`). At most 4 pairs per counter; further pairs count in
+  `axiomSendApiFlags.other`. Hellomoon sends and rejected bodies are not counted. Nothing else of the body is kept. A funded
+  round with MEV `Reduced` proves the fix by a timeline `diag` key `axiomSendApiFlags.<a>|<b>` other than `0|0`, no
+  `axiomSendUnproven.axiom-api.body-shape`, and `evidence.axiomSend.transports["axiom-api"]` ≥ 1 on the order leg.
+- **Unchanged**: exact host/path/POST and Origin, the opaque prefix rule, one `:`, strict base64, the size bounds,
+  single-signer v1 with the trailing-64-byte signature, same-signature fold (any transport, any time in the window),
+  the 1 s different-signature veto, Hellomoon parsing, success/helius/receipt handling, `schemaVersion`, units
+  (`allow_hosts`), every other platform.
+- **Tests**: `TestAxiomSolana.test_v1045_*` (`1|0`, `0|1`, `12|3456`, `9999|9999`, leading zeros → same signature as `0|0`;
+  5 digits, signs, empty, non-digit, Unicode digits, three numbers → `body-shape`; api(other pair) + Hellomoon fold into one
+  leg anchored on the earliest send; an api-only round has a leg; a different signature within 1 s vetoes; the diag
+  counter, its bound, `/health` and timeline); the `1|0` / `0|1` → `body-shape` expectations are now decodes.
+
+EU consumer: no change (`axiomAddonSupported` accepts `-v10.33` and later).
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 

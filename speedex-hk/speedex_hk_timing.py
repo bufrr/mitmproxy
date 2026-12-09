@@ -357,7 +357,7 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # never success/eligibility/anchor/hkL1aMs. Diag: gmgnTradeHashEntries / gmgnTradeHashArrivals.
 # v10.33 (2026-11-22): Axiom (axiom.trade, Solana). Order anchor (platform "axiom", orderRequestSource
 # "axiom-solana-send", anchorRole order, chain solana) = request hook of the first proven send of a tx: POST
-# api.axiom.trade/wo/batched-send-tx-v4 ("0|0|<b64 6B>:<b64 tx>") or <region>.lunar-lander.hellomoon.io
+# api.axiom.trade/wo/batched-send-tx-v4 ("<n>|<n>|<prefix>:<b64 tx>", v10.45) or <region>.lunar-lander.hellomoon.io
 # /sendBatch-cors (u16 BE length + tx), Origin https://axiom.trade, Solana v1 tx with one signer (trailing 64
 # bytes). Same-signature sends fold into that leg; a different signature within 1 s of its first send vetoes
 # it. Success = cluster*.axiom.trade room sol-v2|user-tx:<uuid> with content[0] == the leg's signature;
@@ -439,7 +439,14 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # untruncated effective patterns), allowHostsCount and allowHostsChars (full pattern count and total characters), from
 # the same source as the preview (mitmproxy options > env declaration > unavailable → all three null). The preview
 # keeps its bound. Collection, parsing, correlation and schemaVersion unchanged.
-ADDON_VERSION = "2026.12.09-capture-scope-digest-v10.44"
+# v10.45 (2026-12-09, owner: "fix the addon 0|0 too"): the api.axiom.trade send body leads with two numbers, "0|0" with
+# Axiom's MEV setting Off and another pair with MEV Reduced (live since 2026-12-08), so under Reduced every api send was
+# body-shape and the order leg anchored on the Hellomoon fanout only (a round with only the api send had no leg). The
+# body is now "<n>|<n>|<opaque prefix>:<b64 tx>", each number 1-4 ASCII digits, not interpreted. Prefix, single ':',
+# strict base64, size, Origin, single-signer v1, trailing-64-byte signature, fold and 1 s veto unchanged. New diag
+# axiomSendApiFlags.<a>|<b> (global + per run) counts decoded api sends by their pair (integers 0-9999), at most 4
+# pairs per counter, further pairs in axiomSendApiFlags.other. Units, collection, correlation, schemaVersion unchanged.
+ADDON_VERSION = "2026.12.09-axiom-api-flags-v10.45"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -1067,8 +1074,9 @@ def _helius_server_frame(flow, payload):
 # ── v10.33 Axiom (axiom.trade, Solana) ───────────────────────────────────────
 # Product facts (2026-11-22, 5 funded round trips): on the buy/sell click the page (Origin https://axiom.trade)
 # POSTs the same signed v1 transaction to
-#   - api.axiom.trade /wo/batched-send-tx-v4, text body "0|0|<opaque prefix>:<base64 signed tx>" (v10.34: the
-#     prefix is a 9-char token of unknown alphabet live; matched as [^|:]{1,32}, never decoded/kept), and
+#   - api.axiom.trade /wo/batched-send-tx-v4, text body "<n>|<n>|<opaque prefix>:<base64 signed tx>" (v10.45: two
+#     leading numbers of 1-4 ASCII digits, "0|0" with MEV Off and another pair with MEV Reduced, not interpreted;
+#     v10.34: the prefix is a 9-char token of unknown alphabet live; matched as [^|:]{1,32}, never decoded/kept), and
 #   - 14 Hellomoon regions <r>.lunar-lander.hellomoon.io /sendBatch-cors, binary body = u16 big-endian length
 #     + the same raw tx bytes.
 # The tx is Solana v1 (first byte 0x81) with ONE required signature, serialized after the message, i.e. the
@@ -1109,8 +1117,14 @@ _AXIOM_EVM_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 AXIOM_SEND_BODY_MAX = 2 + _SOL_TX_V1_MAX_BYTES
 # v10.34: live bodies carry a 9-char prefix of unknown alphabet (not base64 of 6 bytes) → the prefix is an
 # opaque bounded token (no '|' / ':'), matched only, never decoded or kept; exactly one ':' then one strict
-# base64 tx. The only capture group is the tx.
-_AXIOM_API_BODY_RE = re.compile(r"0\|0\|[^|:]{1,32}:([A-Za-z0-9+/]+={0,2})")
+# base64 tx. v10.45: the two leading numbers are 1-4 ASCII digits each ([0-9], not \d: no Unicode digits), "0|0"
+# with MEV Off; they are not interpreted. Groups: the two numbers (diag only) and the tx.
+_AXIOM_API_BODY_RE = re.compile(r"([0-9]{1,4})\|([0-9]{1,4})\|[^|:]{1,32}:([A-Za-z0-9+/]+={0,2})")
+# v10.45 diag: decoded api sends counted by their leading-number pair "<a>|<b>" (integers 0-9999), at most
+# AXIOM_API_FLAGS_KEYS_MAX pairs per counter (global diag, each run's diag); further pairs share ".other".
+AXIOM_API_FLAGS_DIAG = "axiomSendApiFlags."
+AXIOM_API_FLAGS_OTHER = AXIOM_API_FLAGS_DIAG + "other"
+AXIOM_API_FLAGS_KEYS_MAX = 4
 # Room id tolerance = the EU consumer's /^sol-v2\|(user-tx|balance-updates-user):[0-9a-fA-F-]{8,64}$/.
 _AXIOM_ROOM_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
 AXIOM_USER_TX_BATCH_MAX = 32
@@ -1152,41 +1166,56 @@ def _axiom_v1_single_sig(raw):
 
 
 def _axiom_send_sig(transport, headers, body):
-    """In-memory parse of one Axiom send request body (bytes) → (sig | None, reason | None).
+    """In-memory parse of one Axiom send request body (bytes) → (sig | None, reason | None, flags | None).
 
-    Origin must be exactly https://axiom.trade. axiom-api: ASCII "0|0|<opaque token>:<b64 tx>" (one tx);
-    hellomoon: u16 big-endian length that covers exactly the rest of the body (one tx). Fail closed."""
+    Origin must be exactly https://axiom.trade. axiom-api: ASCII "<n>|<n>|<opaque token>:<b64 tx>" (one tx, each
+    number 1-4 ASCII digits, not interpreted); hellomoon: u16 big-endian length that covers exactly the rest of the
+    body (one tx). flags = the api body's two leading numbers as ints, only when its signature was derived (diag
+    only); None for hellomoon and every rejection. Fail closed."""
     try:
         origin = headers.get("origin")
     except Exception:
         origin = None
     if origin != AXIOM_ORIGIN:
-        return None, "origin"
+        return None, "origin", None
     if not isinstance(body, (bytes, bytearray)) or not 3 <= len(body) <= 4 * AXIOM_SEND_BODY_MAX:
-        return None, "size"
+        return None, "size", None
+    flags = None
     if transport == "axiom-api":
         try:
             m = _AXIOM_API_BODY_RE.fullmatch(bytes(body).decode("ascii"))
         except UnicodeDecodeError:
             m = None
         if not m:
-            return None, "body-shape"
+            return None, "body-shape", None
         try:
             # The prefix is an opaque token: matched by shape only, never decoded or retained.
-            raw = base64.b64decode(m.group(1), validate=True)
+            raw = base64.b64decode(m.group(3), validate=True)
         except Exception:
-            return None, "body-shape"
+            return None, "body-shape", None
+        flags = (int(m.group(1)), int(m.group(2)))
     elif transport == "hellomoon":
         if len(body) > AXIOM_SEND_BODY_MAX:
-            return None, "size"
+            return None, "size", None
         if int.from_bytes(body[:2], "big") != len(body) - 2:
-            return None, "body-shape"
+            return None, "body-shape", None
         raw = bytes(body[2:])
     else:
-        return None, "body-shape"
+        return None, "body-shape", None
     if len(raw) > _SOL_TX_V1_MAX_BYTES:
-        return None, "size"
-    return _axiom_v1_single_sig(raw)
+        return None, "size", None
+    sig, reason = _axiom_v1_single_sig(raw)
+    return sig, reason, (flags if sig else None)
+
+
+def _axiom_api_flags_key(counter, flags):
+    """v10.45 diag key for one decoded api send's (a, b) in `counter`: "axiomSendApiFlags.<a>|<b>" while the counter
+    holds this pair or fewer than AXIOM_API_FLAGS_KEYS_MAX pairs, else "axiomSendApiFlags.other"."""
+    key = f"{AXIOM_API_FLAGS_DIAG}{flags[0]}|{flags[1]}"
+    if key in counter:
+        return key
+    held = sum(1 for k in counter if k.startswith(AXIOM_API_FLAGS_DIAG) and k != AXIOM_API_FLAGS_OTHER)
+    return key if held < AXIOM_API_FLAGS_KEYS_MAX else AXIOM_API_FLAGS_OTHER
 
 
 def _request_bytes(req):
@@ -6068,6 +6097,17 @@ class Store:
             rid = self._axiom_window_locked(window, t_obs)
             self._axiom_diag_locked(rid, f"axiomSendUnproven.{transport}.{label}")
 
+    def note_axiom_api_flags(self, window, flags, t_obs):
+        """v10.45: one api.axiom.trade send whose signature was derived (parsed only under a capture window) → the
+        global diag and, while the hook-entry window is still open, the run's diag count it under its leading-number
+        pair (bounded per counter, _axiom_api_flags_key). Diag only: no leg, event or value; numbers never interpreted."""
+        with self.lock:
+            rid = self._axiom_window_locked(window, t_obs)
+            self.diag[_axiom_api_flags_key(self.diag, flags)] += 1
+            if rid:
+                counter = self.run_diag[rid]
+                counter[_axiom_api_flags_key(counter, flags)] += 1
+
     def axiom_send_in_open_window(self, window, ev, sig, transport):
         """v10.33: one proven Axiom send (signature derived in memory) → (rid, leg | None, verdict).
 
@@ -8389,11 +8429,13 @@ class SpeedexHkTiming:
         the body is parsed in memory for the public signature only (bytes/prefix/headers/query dropped)."""
         head_snapshots = HEADS.snapshot(window[0], t_obs)
         body = _request_bytes(flow.request)
-        sig, reason = _axiom_send_sig(transport, getattr(flow.request, "headers", {}), body)
+        sig, reason, flags = _axiom_send_sig(transport, getattr(flow.request, "headers", {}), body)
         body = None
         if not sig:
             STORE.note_axiom_send_unproven(window, transport, reason, t_obs)
             return
+        if flags is not None:
+            STORE.note_axiom_api_flags(window, flags, t_obs)
         ev = {
             "t": t_obs,
             "tw": t_wall,

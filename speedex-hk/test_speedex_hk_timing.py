@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.44"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.45"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7410,7 +7410,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.09-capture-scope-digest-v10.44")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.09-axiom-api-flags-v10.45")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11806,7 +11806,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-capture-scope-digest-v10.44")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-api-flags-v10.45")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -11848,9 +11848,9 @@ class TestAxiomSolana(unittest.TestCase):
         return raw, A._b58encode(raw[-64:])
 
     @classmethod
-    def api_body(cls, raw):
+    def api_body(cls, raw, flags="0|0"):
         import base64
-        return "0|0|" + cls.PREFIX + ":" + base64.b64encode(raw).decode()
+        return flags + "|" + cls.PREFIX + ":" + base64.b64encode(raw).decode()
 
     @staticmethod
     def hm_body(raw):
@@ -11921,13 +11921,15 @@ class TestAxiomSolana(unittest.TestCase):
         raw = base64.b64decode(self.VEC["mainnet"]["b64"])
         h = {"origin": "https://axiom.trade"}
         sig = self.VEC["mainnet"]["sig"]
-        self.assertEqual(A._axiom_send_sig("axiom-api", h, self.api_body(raw).encode()), (sig, None))
-        self.assertEqual(A._axiom_send_sig("hellomoon", h, self.hm_body(raw)), (sig, None))
+        self.assertEqual(A._axiom_send_sig("axiom-api", h, self.api_body(raw).encode()), (sig, None, (0, 0)))
+        self.assertEqual(A._axiom_send_sig("hellomoon", h, self.hm_body(raw)), (sig, None, None))
+        self.assertEqual(A._axiom_send_sig("axiom-api", h, self.api_body(raw, "1|0").encode()), (sig, None, (1, 0)),
+                         "v10.45: other leading numbers (MEV Reduced) decode the same signature")
         bad = [
             ("axiom-api", {"origin": "https://evil.example"}, self.api_body(raw).encode(), "origin"),
             ("axiom-api", {}, self.api_body(raw).encode(), "origin"),
             ("axiom-api", {"origin": "https://axiom.trade.evil.example"}, self.api_body(raw).encode(), "origin"),
-            ("axiom-api", h, self.api_body(raw).replace("0|0|", "1|0|", 1).encode(), "body-shape"),
+            ("axiom-api", h, self.api_body(raw, "1|0|0").encode(), "body-shape"),
             ("axiom-api", h, self.api_body(raw).replace("0|0|", "", 1).encode(), "body-shape"),
             ("axiom-api", h, ("0|0|" + "p" * 33 + ":" + base64.b64encode(raw).decode()).encode(), "body-shape"),
             ("axiom-api", h, (self.api_body(raw) + "," + self.PREFIX + ":" + base64.b64encode(raw).decode()).encode(),
@@ -11944,7 +11946,7 @@ class TestAxiomSolana(unittest.TestCase):
         ]
         for transport, headers, body, reason in bad:
             with self.subTest(f"{transport}:{reason}:{len(body)}"):
-                self.assertEqual(A._axiom_send_sig(transport, headers, body), (None, reason))
+                self.assertEqual(A._axiom_send_sig(transport, headers, body), (None, reason, None))
 
     def test_exact_send_routes(self):
         self.assertEqual(len(A.AXIOM_HELLOMOON_HOSTS), 14)
@@ -12316,7 +12318,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-capture-scope-digest-v10.44")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-api-flags-v10.45")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -12328,7 +12330,7 @@ class TestAxiomSolana(unittest.TestCase):
         h = {"origin": "https://axiom.trade"}
         for prefix in (self.PREFIX, "AbCd1234", "x", "p" * 32, "1795.358/6+"):
             with self.subTest(prefix=len(prefix)):
-                self.assertEqual(A._axiom_send_sig("axiom-api", h, f"0|0|{prefix}:{tx}".encode()), (sig, None))
+                self.assertEqual(A._axiom_send_sig("axiom-api", h, f"0|0|{prefix}:{tx}".encode()), (sig, None, (0, 0)))
         two_sig = base64.b64encode(base64.b64decode(self.VEC["synthetic"]["twoSig"]["b64"])).decode()
         legacy = base64.b64encode(bytes([1]) + b"\x41" * 64 + b"\x41" * 40).decode()
         for name, body, reason in [
@@ -12342,13 +12344,13 @@ class TestAxiomSolana(unittest.TestCase):
             ("non-base64 tx", f"0|0|{self.PREFIX}:{tx[:-4]}!!!!", "body-shape"),
             ("bad padding", f"0|0|{self.PREFIX}:{tx}A", "body-shape"),
             ("trailing newline", f"0|0|{self.PREFIX}:{tx}\n", "body-shape"),
-            ("other markers", f"0|1|{self.PREFIX}:{tx}", "body-shape"),
             ("non-ascii prefix", f"0|0|préfix:{tx}", "body-shape"),
             ("legacy tx", f"0|0|{self.PREFIX}:{legacy}", "not-v1"),
             ("multi-signer tx", f"0|0|{self.PREFIX}:{two_sig}", "not-single-signer"),
+            ("legacy tx, other numbers", f"7|42|{self.PREFIX}:{legacy}", "not-v1"),
         ]:
             with self.subTest(name):
-                self.assertEqual(A._axiom_send_sig("axiom-api", h, body.encode("utf-8")), (None, reason))
+                self.assertEqual(A._axiom_send_sig("axiom-api", h, body.encode("utf-8")), (None, reason, None))
         # End to end: a live-length 9-char prefix anchors a leg; nothing of it is kept anywhere.
         raw2, sig2 = self.tx()
         f = self.send("axiom-api", raw2)
@@ -12359,6 +12361,140 @@ class TestAxiomSolana(unittest.TestCase):
         dumped = json.dumps([A.STORE.timeline(self.run, full=True), dict(A.STORE.events), dict(A.STORE.diag),
                              legs, f.metadata], default=str)
         self.assertNotIn(self.PREFIX, dumped)
+
+    # ── v10.45: api body leading numbers (MEV Off "0|0", MEV Reduced another pair) ──
+    def test_v1045_any_leading_numbers_decode_the_same_signature(self):
+        import base64
+        raw = base64.b64decode(self.VEC["mainnet"]["b64"])
+        sig = self.VEC["mainnet"]["sig"]
+        h = {"origin": "https://axiom.trade"}
+        base = A._axiom_send_sig("axiom-api", h, self.api_body(raw).encode())
+        self.assertEqual(base, (sig, None, (0, 0)))
+        for flags, pair in [("1|0", (1, 0)), ("0|1", (0, 1)), ("12|3456", (12, 3456)), ("9999|9999", (9999, 9999)),
+                            ("0012|7", (12, 7)), ("0000|0", (0, 0))]:
+            with self.subTest(flags=flags):
+                self.assertEqual(A._axiom_send_sig("axiom-api", h, self.api_body(raw, flags).encode()),
+                                 (sig, None, pair), "same tx → same signature as its 0|0 form; numbers not interpreted")
+        for flags in ["12345|0", "0|10000", "|0", "0|", "|", "-1|0", "0|-1", "+1|0", "a|0", "0|b", "1.5|0", "0x1|0",
+                      "1_0|0", " 1|0", "1 |0", "0|0|0", "1|0|0", "0",
+                      "١|0", "0|٣", "１|0", "²|0", "১|২"]:
+            with self.subTest(flags=flags.encode("unicode_escape").decode()):
+                body = self.api_body(raw, flags).encode("utf-8")
+                self.assertEqual(A._axiom_send_sig("axiom-api", h, body), (None, "body-shape", None))
+        # ASCII [0-9] is in the pattern itself, not only a side effect of the ASCII decode (Python \d is Unicode).
+        for flags in ("١|0", "１|2", "0|३"):
+            self.assertIsNone(A._AXIOM_API_BODY_RE.fullmatch(f"{flags}|p:AAAA"), flags)
+        self.assertIsNotNone(A._AXIOM_API_BODY_RE.fullmatch("1|2|p:AAAA"))
+        # Every other check is unchanged under other numbers.
+        legacy = base64.b64encode(bytes([1]) + b"\x41" * 64 + b"\x41" * 40).decode()
+        tx = base64.b64encode(raw).decode()
+        for name, body, reason in [
+            ("other origin", (self.api_body(raw, "1|0"), {"origin": "https://evil.example"}), "origin"),
+            ("prefix over 32", (f"1|0|{'p' * 33}:{tx}", h), "body-shape"),
+            ("missing prefix", (f"12|3456|:{tx}", h), "body-shape"),
+            ("two txs", (f"1|0|{self.PREFIX}:{tx}:{tx}", h), "body-shape"),
+            ("non-base64 tx", (f"0|1|{self.PREFIX}:{tx[:-4]}!!!!", h), "body-shape"),
+            ("legacy tx", (f"1|0|{self.PREFIX}:{legacy}", h), "not-v1"),
+            ("oversized", ("1|0|p:" + "A" * (4 * A.AXIOM_SEND_BODY_MAX), h), "size"),
+        ]:
+            with self.subTest(name):
+                text, headers = body
+                self.assertEqual(A._axiom_send_sig("axiom-api", headers, text.encode()), (None, reason, None))
+
+    def test_v1045_api_with_other_numbers_folds_with_hellomoon(self):
+        raw, sig = self.tx()
+        t_api = self.clock
+        self.send("axiom-api", raw, body=self.api_body(raw, "1|0"))
+        for r in ("lax", "nyc", "fra"):
+            self.clock += 1  # the Hellomoon copies follow the api send by 0-1 ms live
+            self.send("hellomoon", raw, host=f"{r}.lunar-lander.hellomoon.io")
+        legs = self.axiom_legs()
+        self.assertEqual(len(legs), 1, "api send (MEV Reduced numbers) + Hellomoon fanout = one logical leg")
+        self.assertEqual(legs[0]["tOrderOutMs"], t_api, "anchored on the earliest send, the api request")
+        self.assertEqual(legs[0]["_axiomSend"]["firstTransport"], "axiom-api")
+        self.assertEqual(legs[0]["_axiomSend"]["transports"], {"axiom-api": 1, "hellomoon": 3})
+        self.assertEqual(self.polls, [sig])
+        self.clock += 300
+        self.cluster(sig)
+        self.assertEqual(self.rows()[0]["hkL1aMs"], 303, "HK-L1a′ from the api send (first) to the user-tx frame")
+        self.assertFalse([k for k in A.STORE.diag if k.startswith("axiomSendUnproven")])
+        # Hellomoon first, then the api body: the leg stays anchored on the first (Hellomoon) send.
+        raw2, sig2 = self.tx(0x63)
+        self.clock += 5000
+        t_hm = self.clock
+        self.send("hellomoon", raw2)
+        self.clock += 1
+        self.send("axiom-api", raw2, body=self.api_body(raw2, "12|3456"))
+        leg2 = next(x for x in self.axiom_legs() if x["_axiomSig"] == sig2)
+        self.assertEqual(leg2["tOrderOutMs"], t_hm)
+        self.assertEqual(leg2["_axiomSend"]["firstTransport"], "hellomoon")
+        self.assertEqual(leg2["_axiomSend"]["transports"], {"hellomoon": 1, "axiom-api": 1})
+
+    def test_v1045_api_only_round_gets_a_leg(self):
+        raw, sig = self.tx()
+        t_api = self.clock
+        self.send("axiom-api", raw, body=self.api_body(raw, "0|1"))
+        legs = self.axiom_legs()
+        self.assertEqual([(x["_axiomSig"], x["tOrderOutMs"]) for x in legs], [(sig, t_api)],
+                         "a round whose page sends only the api request still has its order leg")
+        self.assertEqual(legs[0]["_axiomSend"]["transports"], {"axiom-api": 1})
+
+    def test_v1045_different_signature_within_1s_vetoes(self):
+        raw_a, sig_a = self.tx(0x41)
+        raw_b, sig_b = self.tx(0x52)
+        self.send("axiom-api", raw_a, body=self.api_body(raw_a, "1|0"))
+        self.clock += 40
+        self.send("axiom-api", raw_b, body=self.api_body(raw_b, "1|0"))
+        legs = self.axiom_legs()
+        self.assertEqual(len(legs), 1, "the conflicting signature gets no leg")
+        self.assertTrue(legs[0]["_anchorVeto"])
+        self.assertEqual(legs[0]["incomplete"], "axiom-send-sig-conflict")
+        self.clock += 20
+        self.send("hellomoon", raw_b)
+        self.assertEqual(len(self.axiom_legs()), 1)
+        self.assertEqual(A.STORE.diag["axiomSendSigConflict"], 1)
+        self.assertEqual(A.STORE.diag["axiomSendConflictSig"], 1)
+        self.assertEqual(A.STORE.run_diag[self.run]["axiomSendApiFlags.1|0"], 2, "both api sends decoded")
+
+    def test_v1045_flags_diag_counts_pairs_bounded(self):
+        pairs = ["0|0", "1|0", "0|1", "12|3456", "9999|9999", "5|5", "0|0", "0012|3456"]
+        for i, flags in enumerate(pairs):
+            raw, _ = self.tx(0x10 + i)
+            self.clock += 1500  # a new trade each time (outside the 1 s fanout veto)
+            self.send("axiom-api", raw, body=self.api_body(raw, flags))
+        self.assertEqual(len(self.axiom_legs()), len(pairs))
+        expected = {"axiomSendApiFlags.0|0": 2, "axiomSendApiFlags.1|0": 1, "axiomSendApiFlags.0|1": 1,
+                    "axiomSendApiFlags.12|3456": 2, "axiomSendApiFlags.other": 2}
+        flag_keys = lambda d: {k: v for k, v in d.items() if k.startswith("axiomSendApiFlags.")}
+        self.assertEqual(flag_keys(A.STORE.run_diag[self.run]), expected, "≤ 4 pairs, later pairs share .other")
+        self.assertEqual(flag_keys(A.STORE.diag), expected)
+        # Hellomoon sends and rejected api bodies are not counted; a send with no capture window is never parsed.
+        raw, _ = self.tx(0x70)
+        self.clock += 1500
+        self.send("hellomoon", raw)
+        self.send("axiom-api", raw, body=self.api_body(raw, "12345|0"))
+        self.assertEqual(A.STORE.diag["axiomSendUnproven.axiom-api.body-shape"], 1)
+        self.assertEqual(flag_keys(A.STORE.run_diag[self.run]), expected)
+        tl = A.STORE.timeline(self.run)
+        self.assertEqual(flag_keys(tl["diag"]), expected, "per-run counter in the timeline diag")
+        health = _http_json("GET", "http://127.0.0.1:8072/health")[1]
+        self.assertEqual(flag_keys(health["diag"]), expected, "global counter in /health diag")
+        A.STORE.mark_close(self.run)
+        raw, _ = self.tx(0x71)
+        self.clock += 1500
+        self.send("axiom-api", raw, body=self.api_body(raw, "1|0"))
+        self.assertEqual(A.STORE.diag["axiomSendApiFlags.1|0"], 1)
+        self.assertEqual(A.STORE.run_diag[self.run]["axiomSendApiFlags.1|0"], 1)
+        # A window captured at hook entry that closed before the count → global only.
+        A.STORE.note_axiom_api_flags((self.run, A.STORE.marks[self.run].get("epoch")), (1, 0), self.clock)
+        self.assertEqual(A.STORE.diag["axiomSendApiFlags.1|0"], 2)
+        self.assertEqual(A.STORE.run_diag[self.run]["axiomSendApiFlags.1|0"], 1)
+        # Content-free: keys carry only the two integers; no prefix, signature or body.
+        dumped = json.dumps([dict(A.STORE.diag), {k: dict(v) for k, v in A.STORE.run_diag.items()}])
+        self.assertNotIn(self.PREFIX, dumped)
+        self.assertNotIn("0012", dumped)
+        for k in flag_keys(A.STORE.diag):
+            self.assertRegex(k, r"^axiomSendApiFlags\.(?:other|(?:0|[1-9][0-9]{0,3})\|(?:0|[1-9][0-9]{0,3}))$")
 
     # ── v10.34: user-tx reasons and transport shapes ──
     def ws_frame(self, payload, is_text=True, host="cluster9.axiom.trade"):
