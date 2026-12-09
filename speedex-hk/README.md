@@ -656,6 +656,18 @@ Up to v10.44 the addon required the literal `0|0|`, so under `Reduced` every api
 
 EU consumer: no change (`axiomAddonSupported` accepts `-v10.33` and later).
 
+## 2026.12.09-keccak-pad-v10.46
+
+Fixes a Keccak-256 `pad10*1` padding boundary bug in `_keccak256(data)` whenever `len(data) % 136 == 135` (`rate - 1`).
+
+- **Root cause**: previously `_keccak256` executed `padded.append(0x01); while len(padded) % rate != rate - 1: padded.append(0); padded.append(0x80)`. When `len(data) % 136 == 135`, appending `0x01` brought `len(padded)` to a multiple of `136`, so the `while` loop appended 135 extra zero bytes plus `0x80` (a spurious extra 136-byte block) instead of setting bit `0x80` in the same final byte (`0x01 | 0x80 = 0x81`).
+- **Impact**: every EVM signed transaction of length `136*k + 135` bytes (including 951-byte Axiom BSC sell EIP-1559 transactions once wallet nonce ≥ 256, `951 = 6*136 + 135`) derived a corrupted `txHash`, preventing direct binding to `user-tx` and `rpc-receipt`; any unsigned EIP-1559 payload of length `136*k + 135` also derived a corrupted sighash in `_evm_recover_sender`.
+- **Fix**: `padded = bytearray(data); padded.append(0x01); while len(padded) % rate != 0: padded.append(0); padded[-1] |= 0x80`.
+- **Unchanged**: units (`allow_hosts`), `axiomEvmReplacement`, collection, correlation, `schemaVersion`, every other platform.
+- **Tests**: `TestKeccakPadV1046` — independent `ethers@6.17.0` (`@noble/hashes/sha3`) reference Keccak-256 vectors across rate boundaries `len = 0, 1, 134, 135, 136, 137, 271, 272, 950, 951, 952`; end-to-end 951-byte signed BSC EIP-1559 sell through `/wo/batched-bnb-send-tx` binding directly to `user-tx` and `rpc-receipt` with `axiomEvmReplacement` absent; and sender recovery on a 271-byte (`len % 136 == 135`) unsigned EIP-1559 signing payload.
+
+EU consumer: no change (`axiomAddonSupported` accepts `-v10.33` and later).
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

@@ -446,7 +446,14 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # strict base64, size, Origin, single-signer v1, trailing-64-byte signature, fold and 1 s veto unchanged. New diag
 # axiomSendApiFlags.<a>|<b> (global + per run) counts decoded api sends by their pair (integers 0-9999), at most 4
 # pairs per counter, further pairs in axiomSendApiFlags.other. Units, collection, correlation, schemaVersion unchanged.
-ADDON_VERSION = "2026.12.09-axiom-api-flags-v10.45"
+# v10.46 (2026-12-09): fix Keccak-256 pad10*1 boundary bug in _keccak256 when len(data) % 136 == 135 (rate - 1).
+# Previously `padded.append(0x01)` made `len(padded) % 136 == 0`, causing the loop to append 135 extra zero bytes plus
+# `0x80` (a spurious extra 136-byte block) instead of setting bit `0x80` in the same byte (`0x01 | 0x80 = 0x81`). That
+# corrupted the tx hash of every EVM tx of length 136*k + 135 (e.g. 951-byte Axiom BSC sell EIP-1559 txs once wallet
+# nonce >= 256) and the sighash of any unsigned EIP-1559 payload of length 136*k + 135 in sender recovery. Fixed via
+# `while len(padded) % rate != 0: padded.append(0); padded[-1] |= 0x80`. Units, allow_hosts, axiomEvmReplacement,
+# collection, correlation and schemaVersion unchanged.
+ADDON_VERSION = "2026.12.09-keccak-pad-v10.46"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -564,9 +571,9 @@ def _keccak256(data):
     s = [0] * 25
     padded = bytearray(data)
     padded.append(0x01)
-    while len(padded) % rate != rate - 1:
+    while len(padded) % rate != 0:
         padded.append(0)
-    padded.append(0x80)
+    padded[-1] |= 0x80
     for off in range(0, len(padded), rate):
         blk = padded[off : off + rate]
         for i in range(rate // 8):

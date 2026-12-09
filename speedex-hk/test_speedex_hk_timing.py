@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.45"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.46"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7410,7 +7410,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.09-axiom-api-flags-v10.45")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.09-keccak-pad-v10.46")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11806,7 +11806,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-api-flags-v10.45")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-keccak-pad-v10.46")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12318,7 +12318,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-api-flags-v10.45")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-keccak-pad-v10.46")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -14429,6 +14429,113 @@ class TestAxiomEvmRpcReceiptV1043(unittest.TestCase):
                       "4b" * 32, "effectiveGasPrice"):
             self.assertNotIn(value, dump)
         self.assertIn("rpc-receipt", dump)
+
+
+class TestKeccakPadV1046(unittest.TestCase):
+    """v10.46: Keccak-256 pad10*1 boundary fix when len(data) % 136 == 135 (final byte 0x81, never an extra 136B block).
+    All reference digests, signed tx hashes, and ECDSA signatures below were computed independently with ethers@6.17.0
+    (@noble/hashes/sha3) over synthetic inputs / throwaway key 0x33..33 (never self-verified against _keccak256)."""
+
+    # Independent ethers@6.17.0 (@noble/hashes/sha3) Keccak-256 digests on bytes((i * 31 + 17) & 0xFF for i in range(n))
+    RATE_BOUNDARY_VECTORS = (
+        (0, "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"),
+        (1, "0552ab8dc52e1cf9328ddb97e0966b9c88de9cca97f48b0110d7800982596158"),
+        (134, "841d6db4918533c74b2a18c0e05959d0bb8ae46b3c9e34a4c6252cec9659071a"),
+        (135, "3a848e1503ac309144cabe51bf9730ad3a6f9046dda8f1a34e38b17b7c26dbc2"),  # rate - 1 -> pad byte 0x81
+        (136, "c6d6d0c8a35c97a20143fe33bfecb376109bd4ef4b3bf72dc67584e67a17be79"),  # rate
+        (137, "0a65ec386008feb3af842f7c806a633c877ab272da8203c5c74ea863506ac0e9"),
+        (271, "ce70e47c97dfbd49a9c706a41a2de2bd40e5cb0d7b19e0f2cf2e11753f3f9c55"),  # 2*rate - 1 -> pad byte 0x81
+        (272, "46e7950dc4739dc15611cbc95a841728fe6bccd47c56729de1b30e19975d2ab0"),
+        (950, "b4581080eaf4ae6dcd31fa1cb5de2f40a3f053d949e9668f3f7096c998ded6c0"),
+        (951, "ac4b1325b0e440e99ba032aa3e15edf5d233f59533ff48ca76b6f35c8a690b50"),  # 7*rate - 1 -> pad byte 0x81
+        (952, "0740e61700615426c17bb61c8c4baa1afcf5341ab5e315cd47e72e3e9914cbba"),
+    )
+    REPEAT_A_VECTORS = (
+        (135, "34367dc248bbd832f4e3e69dfaac2f92638bd0bbd18f2912ba4ef454919cf446"),
+        (136, "a6c4d403279fe3e0af03729caada8374b5ca54d8065329a3ebcaeb4b60aa386e"),
+        (271, "132f47effd6c8b1b299efa53fe68aece77ec8ae4eb2e294f668eec94f76001e1"),
+        (951, "d36356b3a0c23bd14824bec3d2530f5bdfc212b034b27cfcf1e975f37a8c0c87"),
+    )
+    # Throwaway ethers@6.17.0 Wallet("0x" + "33"*32) signed BSC EIP-1559 vectors (holds nothing, synthetic calldata)
+    ETHERS_SENDER = "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb"
+    TX_951_HASH = "0xb47182093f340214893a4a78c4a3aaf4ff9ae1770383d919e6bbd206ef4e19fe"
+    TX_951_SIG = (
+        0,
+        int("9dbcfa19e4de34972a54a22f6349623e1f46324c86f465701b7d5cac5c97d83b", 16),
+        int("3d26bc100422548bc5cfa1660bd5f3cd26e16214411762362610e5e0d8fd7c33", 16),
+    )
+    TX_U271_HASH = "0x5dd43882abff4a946cb724cedbf17495531d672a9d8d4b8faed04578acaa2081"
+    TX_U271_SIGHASH = "cb91c877787284a2efcebe4175c68733148aa0f0a5c75e3ba9cf56d63b9de23a"
+    TX_U271_SIG = (
+        1,
+        int("2f04000eb05a110ea8dc3a5184d74889d993797408dd880bde80ef82ec352b37", 16),
+        int("04411015e423eb5484fc8baf5605be4bbc6441829d76b425c08b35482964bcf4", 16),
+    )
+
+    @classmethod
+    def _build_signed_tx(cls, nonce, data, sig):
+        unsigned = [56, nonce, 1_000_000_000, 3_000_000_000, 250_000, b"\x7a" * 20, 0, data, []]
+        y, r, s = sig
+        raw = b"\x02" + A._rlp_encode(unsigned + [y, r, s])
+        return "0x" + raw.hex(), raw, b"\x02" + A._rlp_encode(unsigned)
+
+    def test_keccak256_rate_boundary_vectors(self):
+        for n, want in self.RATE_BOUNDARY_VECTORS:
+            payload = bytes((i * 31 + 17) & 0xFF for i in range(n))
+            with self.subTest(pattern="lcg", length=n, mod136=n % 136):
+                self.assertEqual(A._keccak256(payload).hex(), want)
+        for n, want in self.REPEAT_A_VECTORS:
+            with self.subTest(pattern="a", length=n, mod136=n % 136):
+                self.assertEqual(A._keccak256(b"a" * n).hex(), want)
+
+    def test_951_byte_signed_bsc_sell_binds_directly_to_user_tx_and_rpc_receipt_without_replacement(self):
+        raw_hex, raw_bytes, _ = self._build_signed_tx(260, bytes.fromhex("18cbafe5") + b"\xab" * 832, self.TX_951_SIG)
+        self.assertEqual(len(raw_bytes), 951)
+        self.assertEqual(len(raw_bytes) % 136, 135)
+        self.assertEqual(A._evm_raw_tx_hash(raw_hex), self.TX_951_HASH)
+
+        t = TestAxiomEvmRpcReceiptV1043("test_route_and_request_parse")
+        t.setUp()
+        try:
+            t.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+            t.post("axiom-bnb-api", [raw_hex])
+            legs = t.legs()
+            self.assertEqual(len(legs), 1)
+            leg = legs[0]
+            self.assertEqual(leg["txHash"], self.TX_951_HASH)
+            self.assertEqual(leg["_axiomEvmKey"], (56, self.TX_951_HASH))
+            # user-tx WS frame with true Keccak-256 hash binds directly (no replacement lookup)
+            t.clock += 210
+            t.frame(t.frame_obj(self.TX_951_HASH, "sell", chain="bnb", wallet=self.ETHERS_SENDER))
+            self.assertEqual(leg["tSuccessPushMs"], t.clock)
+            self.assertNotIn("_axiomEvmReplacement", leg)
+            # page rpc-receipt reply with true Keccak-256 hash binds directly as channelArrivals["rpc-receipt"]
+            t.clock += 45
+            t.poll(t.call(self.TX_951_HASH, 7), t.reply(7, t.receipt(self.TX_951_HASH)))
+            self.assertEqual(t.arrivals(leg)["rpc-receipt"]["tMs"], t.clock)
+            A.STORE.mark_close(t.run)
+            row = t.rows()[0]
+            self.assertEqual(row["txHash"], self.TX_951_HASH)
+            self.assertEqual(row["hkL1aMs"], 210.0)
+            self.assertIsNone(row["evidence"].get("axiomEvmReplacement"))
+            self.assertEqual([c["channel"] for c in row["channelArrivals"]], ["rpc-receipt"])
+            self.assertEqual(row["channelArrivals"][0]["ms"], 255.0)
+        finally:
+            t.doCleanups()
+
+    def test_unsigned_payload_mod136_eq_135_sender_recovery(self):
+        raw_hex, _, unsigned_bytes = self._build_signed_tx(261, bytes.fromhex("18cbafe5") + b"\xcd" * 220, self.TX_U271_SIG)
+        self.assertEqual(len(unsigned_bytes), 271)
+        self.assertEqual(len(unsigned_bytes) % 136, 135)
+        self.assertEqual(A._keccak256(unsigned_bytes).hex(), self.TX_U271_SIGHASH)
+        self.assertEqual(A._evm_raw_tx_hash(raw_hex), self.TX_U271_HASH)
+        facts, reason = A._axiom_evm_tx_facts(raw_hex)
+        self.assertIsNone(reason)
+        self.assertEqual(facts["hash"], self.TX_U271_HASH)
+        self.assertEqual(A._axiom_evm_recover_facts(facts["_recover"]), self.ETHERS_SENDER)
+        # Also verify direct _evm_recover_sender with the recomputed 271-byte sighash
+        _, y, r, s = facts["_recover"]
+        self.assertEqual(A._evm_recover_sender(A._keccak256(unsigned_bytes), y, r, s), self.ETHERS_SENDER)
 
 
 class TestAxiomSolanaEvidenceKeys(unittest.TestCase):
