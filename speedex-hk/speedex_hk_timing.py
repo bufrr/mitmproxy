@@ -46,7 +46,8 @@ speedex-mitm-exp.service 设 18072 与生产同机并存）：
                     输出自带方法/采集环境身份 method=hook-observed@v2 + vantage/
                     instanceId/addonVersion/mitmproxyVersion/pythonVersion）
   GET  /health                                    {ok, marks, legs, addonVersion, instanceId,
-                    pythonVersion, mitmproxyVersion…}；热重载分裂/bind 失败 → 503 如实报错
+                    pythonVersion, mitmproxyVersion, captureIdentity…}；热重载分裂/bind 失败 → 503 如实报错
+                    （v10.44 captureIdentity 带全量 allow_hosts 的 sha256/条数/字符数，见 _capture_identity）
 
 时间戳语义：tOrderOut*/tFirstResp*/tSuccessPush* 均为 hook 入口冻结的
 request-observed 时刻（HK 本机 monotonic ms）——不宣称物理离站；解析/判定耗时
@@ -431,7 +432,14 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # bound); first arrival frozen; status 0x0 / null / mismatch only counted (axiomEvmRpc.rpc-receipt.<label>). Never
 # success, hkL1aMs, eligibility or anchor; independent of our own receipt poll. URL path (provider token), query,
 # headers and bodies are never kept. Other legs, channels and schemaVersion unchanged.
-ADDON_VERSION = "2026.12.09-axiom-evm-rpc-receipt-v10.43"
+# v10.44 (2026-12-09): capture scope identity. captureIdentity.allowHosts is a bounded preview (≤ 16 patterns, each
+# ≤ 512 chars) and the production allow_hosts is one alternation regex of ~1000 chars, so the v10.43 widening (after
+# char 512) left the preview — and any digest of it — unchanged: a batch could not show which decrypt scope it ran
+# under. captureIdentity now also carries allowHostsSha256 (sha256 of the canonical JSON array of the full,
+# untruncated effective patterns), allowHostsCount and allowHostsChars (full pattern count and total characters), from
+# the same source as the preview (mitmproxy options > env declaration > unavailable → all three null). The preview
+# keeps its bound. Collection, parsing, correlation and schemaVersion unchanged.
+ADDON_VERSION = "2026.12.09-capture-scope-digest-v10.44"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -4255,14 +4263,17 @@ def _ctrl_port():
     return p if 1 <= p <= 65535 else 8072
 
 
-def _effective_allow_hosts():
-    """addon 实际生效的 allow_hosts 宿主模式集（mitmdump `--set allow_hosts=…`）。
+ALLOW_HOSTS_PREVIEW_MAX_PATTERNS = 16
+ALLOW_HOSTS_PREVIEW_MAX_CHARS = 512
+
+
+def _full_allow_hosts():
+    """addon 实际生效的 allow_hosts 宿主模式集全量（mitmdump `--set allow_hosts=…`），不截断。
     优先 mitmproxy `ctx.options.allow_hosts`（真实生效值——含空列表 = 未设白名单
     即全量拦截，如实报告）；addon 无法自观测（非 mitmproxy 环境/选项不可读，
     如离线单测）→ 回退 SPEEDEX_HK_ALLOW_HOSTS env（systemd unit 声明值，来源
     如实标注 'env'）；两者都无 → (None, 'unavailable')——未知不猜。
-    返回 (patterns|None, source)。只含 host 正则配置事实：有界（≤16 条、每条
-    ≤512 字符），不落凭据、不 dump 其他 env。"""
+    返回 (patterns|None, source)。只读 host 正则配置事实，不落凭据、不 dump 其他 env。"""
     try:
         from mitmproxy import ctx  # mitmproxy 运行期注入；离线环境 ImportError
 
@@ -4271,23 +4282,62 @@ def _effective_allow_hosts():
         v = None
     if v is not None:
         try:
-            return [str(p)[:512] for p in list(v)[:16]], "mitmproxy-options"
+            return [str(p) for p in list(v)], "mitmproxy-options"
         except Exception:
             pass
     raw = os.environ.get("SPEEDEX_HK_ALLOW_HOSTS")
     if isinstance(raw, str) and raw.strip():
-        return [raw.strip()[:512]], "env"
+        return [raw.strip()], "env"
     return None, "unavailable"
+
+
+def _effective_allow_hosts():
+    """allow_hosts 有界预览 (patterns|None, source)：≤16 条、每条 ≤512 字符。
+    有界的理由：captureIdentity 每批随 timeline 持久化、经 /health 透出并进公开投影，
+    运维可写的任意长正则不得让每个产物无界增长。预览只供人读，不是范围身份——
+    生产 allow_hosts 是一条约 1000 字符的 alternation，第 512 字符之后的增删
+    （如 v10.43 加宽）预览看不出；范围身份见 _allow_hosts_digest。"""
+    hosts, source = _full_allow_hosts()
+    return _allow_hosts_preview(hosts), source
+
+
+def _allow_hosts_preview(hosts):
+    """全量模式列表 → 有界预览（≤16 条、每条 ≤512 字符）；None 原样。"""
+    if hosts is None:
+        return None
+    return [p[:ALLOW_HOSTS_PREVIEW_MAX_CHARS] for p in hosts[:ALLOW_HOSTS_PREVIEW_MAX_PATTERNS]]
+
+
+def _allow_hosts_digest(hosts):
+    """v10.44 全量范围身份：sha256（小写 hex）over UTF-8 的规范 JSON 数组
+    json.dumps(全量模式列表, ensure_ascii=False, separators=(",", ":"))——unit 声明值
+    `X` 的期望摘要即 sha256('["' + JSON 转义后的 X + '"]')；+ 全量条数与字符总数
+    （与预览对照即知是否截断）。未知（None）→ 三者皆 None，不猜。"""
+    if hosts is None:
+        return {"allowHostsSha256": None, "allowHostsCount": None, "allowHostsChars": None}
+    canon = json.dumps(hosts, ensure_ascii=False, separators=(",", ":"))
+    return {
+        "allowHostsSha256": hashlib.sha256(canon.encode("utf-8")).hexdigest(),
+        "allowHostsCount": len(hosts),
+        "allowHostsChars": sum(len(p) for p in hosts),
+    }
 
 
 def _capture_identity():
     """采集/解密身份——每批持久化该实例实际生效的 allow_hosts
     宿主模式集（决定哪些平台可被 HK 观测——切换解密模式后历史批不得拿当前配置
     解释）+ 控制面端口（运行事实：实验实例 18072 与生产 8072 可区分）。
+    allowHosts = 有界预览（_effective_allow_hosts）；allowHostsSha256/Count/Chars =
+    同一次读取的全量值身份（v10.44；预览与摘要同源，不会一读一换）。
     全部配置事实；allowHostsSource 标明证据等级（mitmproxy-options 真实生效值 >
     env unit 声明 > unavailable 未知）。"""
-    hosts, source = _effective_allow_hosts()
-    return {"allowHosts": hosts, "allowHostsSource": source, "ctrlPort": _ctrl_port()}
+    hosts, source = _full_allow_hosts()
+    return {
+        "allowHosts": _allow_hosts_preview(hosts),
+        "allowHostsSource": source,
+        **_allow_hosts_digest(hosts),
+        "ctrlPort": _ctrl_port(),
+    }
 
 
 class Store:
@@ -9357,7 +9407,7 @@ class _Ctrl(BaseHTTPRequestHandler):
                 "instanceId": INSTANCE_ID,
                 "pythonVersion": platform.python_version(),
                 "mitmproxyVersion": _mitmproxy_version(),
-                # 采集/解密身份（实际生效 allow_hosts + 来源 + 控制面
+                # 采集/解密身份（实际生效 allow_hosts 预览 + 全量摘要 + 来源 + 控制面
                 # 端口）——与 timeline 的 _collection_identity().captureIdentity 同源
                 "captureIdentity": _capture_identity(),
                 # v10.42 数据面 RTT 回声（EU 逐轮 R 探测；计数见 diag.rttPingServed）

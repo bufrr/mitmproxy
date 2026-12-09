@@ -9,6 +9,7 @@ fomo-runner.test.mjs、binance-ws.test.mjs、runner-core.mjs 引用的生产样�
 # modules see the same fixture; all servers are owned by this test process.
 import atexit
 import datetime
+import hashlib
 import http.server
 import json
 import zlib
@@ -1504,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.43"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.44"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -6131,8 +6132,9 @@ class TestR10CaptureIdentity(unittest.TestCase):
         ci = A._collection_identity()["captureIdentity"]
         self.assertEqual(
             ci,
-            {"allowHosts": None, "allowHostsSource": "unavailable", "ctrlPort": 8072},
-            "无法自观测且无 env 声明 → 未知不猜（不按当前矩阵反填）",
+            {"allowHosts": None, "allowHostsSource": "unavailable", "allowHostsSha256": None,
+             "allowHostsCount": None, "allowHostsChars": None, "ctrlPort": 8072},
+            "无法自观测且无 env 声明 → 未知不猜（预览与 v10.44 全量摘要皆 null，不按当前矩阵反填）",
         )
 
     def test_env_fallback_declared_source(self):
@@ -6184,6 +6186,114 @@ class TestR10CaptureIdentity(unittest.TestCase):
         )
         blob = json.dumps(body["captureIdentity"])
         self.assertNotIn("SPEEDEX_", blob, "只含配置事实——不含 env 名/值 dump")
+
+
+class TestCaptureScopeDigestV1044(unittest.TestCase):
+    """v10.44: captureIdentity names the full effective allow_hosts, not only its bounded preview. The preview keeps its
+    bound (≤ 16 patterns, each ≤ 512 chars); allowHostsSha256 / allowHostsCount / allowHostsChars identify the whole
+    value from the same read. The production unit's single ~1000-char alternation was widened by v10.43 after char 512,
+    so the preview alone could not tell the two scopes apart."""
+
+    V1043_ALT = r"[a-z0-9]+(?:-[a-z0-9]+)*\.(?:bsc|robinhood-mainnet)\.quiknode\.pro|"
+
+    def setUp(self):
+        fresh()
+        self._env = _EnvGuard(self, "SPEEDEX_HK_ALLOW_HOSTS", "SPEEDEX_HK_CTRL_PORT")
+        os.environ.pop("SPEEDEX_HK_ALLOW_HOSTS", None)
+        os.environ.pop("SPEEDEX_HK_CTRL_PORT", None)
+        guard = patch.dict(sys.modules, {"mitmproxy": None, "mitmproxy.ctx": None})
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def _fake_mitmproxy(self, allow_hosts):
+        mod = types.ModuleType("mitmproxy")
+        mod.ctx = types.SimpleNamespace(options=types.SimpleNamespace(allow_hosts=allow_hosts))
+        sys.modules["mitmproxy"] = mod
+        self.addCleanup(sys.modules.pop, "mitmproxy", None)
+
+    @staticmethod
+    def _unit_allow_hosts(name):
+        """The logical allow_hosts value mitmdump receives from a unit (systemd unescapes a doubled backslash in "…")."""
+        txt = (Path(__file__).parent / name).read_text(encoding="utf-8")
+        m = re.search(r'--set "allow_hosts=([^"]+)"', txt)
+        assert m, name
+        return m.group(1).replace("\\\\", "\\")
+
+    def _identity_under_env(self, value):
+        os.environ["SPEEDEX_HK_ALLOW_HOSTS"] = value
+        return A._capture_identity()
+
+    def test_v1043_widening_changes_the_digest_not_the_preview(self):
+        widened = self._unit_allow_hosts("speedex-mitm.service")
+        self.assertIn(self.V1043_ALT, widened)
+        self.assertGreater(widened.index(self.V1043_ALT), 512, "the v10.43 alternative sits beyond the preview bound")
+        before = widened.replace(self.V1043_ALT, "", 1)
+        old, new = self._identity_under_env(before), self._identity_under_env(widened)
+        self.assertEqual(old["allowHosts"], new["allowHosts"], "the bounded preview cannot tell the scopes apart")
+        self.assertEqual(len(new["allowHosts"][0]), 512)
+        self.assertNotEqual(old["allowHostsSha256"], new["allowHostsSha256"], "the full-value digest does")
+        self.assertEqual([old["allowHostsCount"], new["allowHostsCount"]], [1, 1])
+        self.assertEqual([old["allowHostsChars"], new["allowHostsChars"]], [len(before), len(widened)])
+        self.assertEqual(new["allowHostsChars"] - old["allowHostsChars"], len(self.V1043_ALT))
+        # the local unit is byte-equal to production, so it reads the same scope identity
+        self.assertEqual(self._identity_under_env(self._unit_allow_hosts("speedex-mitm-local.service"))["allowHostsSha256"],
+                         new["allowHostsSha256"])
+
+    def test_canonical_form_and_source_independence(self):
+        pats = [r"^a\.example$", r"^b\.example(:\d+)?$"]
+        canon = b'["^a\\\\.example$","^b\\\\.example(:\\\\d+)?$"]'
+        self._fake_mitmproxy(pats)
+        ci = A._capture_identity()
+        self.assertEqual(ci["allowHostsSource"], "mitmproxy-options")
+        self.assertEqual(ci["allowHostsSha256"], hashlib.sha256(canon).hexdigest(), "sha256 of the compact JSON array")
+        self.assertEqual([ci["allowHostsCount"], ci["allowHostsChars"]], [2, len(pats[0]) + len(pats[1])])
+        # the same single value reads the same digest whether it comes from mitmproxy options or the env declaration
+        sys.modules.pop("mitmproxy")
+        value = self._unit_allow_hosts("speedex-mitm.service")
+        from_env = self._identity_under_env(value)
+        self._fake_mitmproxy([value])
+        from_opts = A._capture_identity()
+        self.assertEqual([from_env["allowHostsSource"], from_opts["allowHostsSource"]], ["env", "mitmproxy-options"])
+        self.assertEqual(from_env["allowHostsSha256"], from_opts["allowHostsSha256"])
+        self.assertEqual(from_opts["allowHostsSha256"],
+                         hashlib.sha256(json.dumps([value], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest())
+
+    def test_empty_list_and_unavailable(self):
+        self._fake_mitmproxy([])
+        ci = A._capture_identity()
+        self.assertEqual([ci["allowHosts"], ci["allowHostsSha256"], ci["allowHostsCount"], ci["allowHostsChars"]],
+                         [[], "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0, 0],
+                         "no allowlist (intercept everything) is a known scope: sha256 of []")
+        sys.modules.pop("mitmproxy")
+        ci = A._capture_identity()
+        self.assertEqual([ci["allowHostsSource"], ci["allowHosts"], ci["allowHostsSha256"], ci["allowHostsCount"],
+                          ci["allowHostsChars"]], ["unavailable", None, None, None, None], "unknown is not guessed")
+
+    def test_digest_covers_what_the_preview_drops(self):
+        pats = [f"^h{i}\\.example$" for i in range(20)] + ["x" * 600]
+        self._fake_mitmproxy(pats)
+        a = A._capture_identity()
+        self.assertEqual(a["allowHosts"], pats[:16], "the preview holds the first 16 patterns")
+        self.assertEqual([a["allowHostsCount"], a["allowHostsChars"]], [21, sum(len(p) for p in pats)])
+        sys.modules.pop("mitmproxy")
+        self._fake_mitmproxy(pats[:20] + ["x" * 599 + "y"])  # differs only past pattern 16 and past char 512
+        b = A._capture_identity()
+        self.assertEqual(a["allowHosts"], b["allowHosts"])
+        self.assertNotEqual(a["allowHostsSha256"], b["allowHostsSha256"])
+        hosts, source = A._effective_allow_hosts()
+        self.assertEqual([len(hosts), source], [16, "mitmproxy-options"], "the preview keeps its bound")
+
+    def test_health_equals_timeline_and_holds_only_scope_facts(self):
+        os.environ["SPEEDEX_HK_ALLOW_HOSTS"] = self._unit_allow_hosts("speedex-mitm.service")
+        tl = A.STORE.timeline("run-ci-v1044")
+        code, body = _http_json("GET", "http://127.0.0.1:8072/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["captureIdentity"], tl["captureIdentity"], "/health and the timeline read the same identity")
+        # ≤ 8 flat keys: the EU sanitizer (batch-egress CAP_ID_ENTRY_MAX) keeps at most 8 scalar/array entries
+        self.assertEqual(list(tl["captureIdentity"]),
+                         ["allowHosts", "allowHostsSource", "allowHostsSha256", "allowHostsCount", "allowHostsChars", "ctrlPort"])
+        self.assertRegex(tl["captureIdentity"]["allowHostsSha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("SPEEDEX_", json.dumps(body["captureIdentity"]))
 
 
 class ChainHeadTests(unittest.TestCase):
@@ -7300,7 +7410,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.09-axiom-evm-rpc-receipt-v10.43")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.09-capture-scope-digest-v10.44")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11696,7 +11806,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-evm-rpc-receipt-v10.43")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-capture-scope-digest-v10.44")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12206,7 +12316,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-evm-rpc-receipt-v10.43")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-capture-scope-digest-v10.44")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──

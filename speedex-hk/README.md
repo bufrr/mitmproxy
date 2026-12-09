@@ -598,6 +598,33 @@ frame the addon adopts as platform success.
 EU consumer: `rpc-receipt` is a chain-domain arrival of Axiom BSC/Robinhood order legs that supplies the proxy E2E column
 (slot `rpc`); canonical HK push, HK-L1a′ and every ranking/export basis stay on `axiom-user-tx-ws`.
 
+## 2026.12.09-capture-scope-digest-v10.44
+
+Capture scope identity. `captureIdentity.allowHosts` is a bounded preview (≤ 16 patterns, each ≤ 512 chars). The bound
+stays: `captureIdentity` is persisted with every batch's timeline, served by `/health` and projected to the public
+artifacts, so an operator-written regex of any length must not grow every artifact. But the production `allow_hosts` is
+one alternation of about 1000 chars, and v10.43 inserted its new alternative after char 512: the preview, and any digest
+of the preview, read the same before and after the widening, so a batch could not show which decrypt scope it ran under.
+
+- **New keys** (same read as the preview; `/health` and timeline identical): `allowHostsSha256` = lower-case hex sha256
+  of the UTF-8 canonical JSON array of the full, untruncated effective patterns
+  (`json.dumps(patterns, ensure_ascii=False, separators=(",", ":"))`), `allowHostsCount` = number of patterns,
+  `allowHostsChars` = total characters. Source order unchanged: mitmproxy `ctx.options.allow_hosts` > the unit's
+  `SPEEDEX_HK_ALLOW_HOSTS` declaration > `unavailable` (all three `null`, never guessed). An empty list (no allowlist,
+  intercept everything) is a known scope: sha256 of `[]`, count 0, chars 0.
+- **Expected value for a node**: take only the `allow_hosts=` argument of the running mitmdump (as
+  docs/hk-operations.md §2 step 3 already requires; never the whole argv) and hash `["<value>"]` in the canonical form, e.g.
+  `python3 -c 'import hashlib,json,sys;print(hashlib.sha256(json.dumps([sys.argv[1]],ensure_ascii=False,separators=(",",":")).encode()).hexdigest())' "$VALUE"`;
+  it must equal `/health` `captureIdentity.allowHostsSha256`. Nodes on the same unit (port changes do not touch
+  `allow_hosts`) read the same digest; the local unit is byte-equal to production.
+- **Unchanged**: preview bound and content, `allowHostsSource`, `ctrlPort`, collection, parsing, correlation,
+  `schemaVersion`, units. `captureIdentity` now has 6 flat keys (the EU sanitizer keeps at most 8).
+- **Older addons** report no digest keys; the EU side reads them as missing (no derivation from the preview).
+- **Tests**: `TestCaptureScopeDigestV1044` (the production unit with and without the v10.43 alternative: same preview,
+  different digest and char count; local unit = production digest; canonical form pinned, options and env sources agree;
+  empty list and unavailable; patterns beyond 16 and chars beyond 512 change the digest only; `/health` = timeline, key
+  order, no env names); `TestR10CaptureIdentity` unavailable shape now includes the three `null` keys.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same
