@@ -11,7 +11,7 @@ speedex 主仓只保留消费侧 `scripts/lib/hk-timing-client.mjs` 等与部署
 | --- | --- |
 | `speedex_hk_timing.py` | mitmproxy addon：下单/成功信号锚关联 + 链 receipt 轮询 + 控制面（`/mark` `/mark/close` `/timeline/<rid>` `/health` `/egress` `/latency`）+ 数据面 RTT 回声（代理口 `GET http://rtt-ping.speedex.invalid/rtt-ping`，v10.42） |
 | `test_speedex_hk_timing.py` | addon 离线测试（合成 flow/frame 夹具）：`python3 test_speedex_hk_timing.py` |
-| `tests/` | 安装/单元行为测试（Node 22，`node --test tests/*.test.mjs`，21 项） |
+| `tests/` | 安装/单元行为测试（Node 22，`node --test tests/*.test.mjs`，25 项） |
 | `install.sh` | 幂等安装/受控重启（用法见文件头；实验实例 `SPEEDEX_HK_INSTANCE=experiment`） |
 | `gen-htpasswd.sh` | 代理认证 htpasswd 生成（{SHA}，凭据不进 argv） |
 | `speedex-mitm.service` | 生产 unit（0.0.0.0:8443 + 控制面 8072） |
@@ -557,6 +557,46 @@ display-only). Collection, parsing, correlation, adoption and `schemaVersion` ar
 EU consumer: `scripts/lib/proxy-rtt.mjs` (one keep-alive socket per batch, 1 warm-up + 5 samples per barrier round,
 valid sample = 200 + `x-speedex-rtt: v1` + `content-length: 0` + empty body; 407 → `auth-rejected`, anything else →
 `addon-unsupported`) and the no-spend `scripts/proxy-rtt-check.mjs --proxy-id <id>`.
+
+## 2026.12.09-axiom-evm-rpc-receipt-v10.43
+
+Axiom EVM toast source (owner: proxy E2E ends at "the toast data get to the mitm proxy"). A page-side capture of three
+funded batches (2026-12-08/09) showed the Axiom page's success banner follows the first reply of its own
+`eth_getTransactionReceipt` poll (~100 ms interval) to its RPC provider — on BSC usually before the `bnb-v2|user-tx`
+frame the addon adopts as platform success.
+
+- **Hosts (dispatch + decrypt scope)**: `<label>.bsc.quiknode.pro` (chainId 56) and `<label>.robinhood-mainnet.quiknode.pro`
+  (4663), exact dot-delimited label form `[a-z0-9]+(?:-[a-z0-9]+)*` (no `*.quiknode.pro`). Added to the production,
+  experiment and local units' `allow_hosts` (local stays byte-equal to production) and the overlay (2026-12-09 section).
+  Without decryption the flow is tunnelled and the arrival is simply absent. The URL path is the provider's token: the
+  addon never reads path or query; `--quiet` sets `flow_detail=0`, so no URL reaches the journal (check on acceptance).
+- **Request** (POST, Origin exactly `https://axiom.trade`, body ≤ 16 KiB): a body without the method name is not a
+  receipt poll (not counted). Otherwise one JSON-RPC 2.0 object or a batch of ≤ 16, each with a pairable id (int, or a
+  1..64-char string; typed — `1` ≠ `"1"`), no duplicate id; every `eth_getTransactionReceipt` call must have params
+  `[0x + 64 hex]`. Only `{window, tReq, items: [(idKey, (chainId, hash))]}` goes into `flow.metadata`.
+- **Response** (hook entry = arrival time, HK clock): HTTP 200, body ≤ 256 KiB (= `stream_large_bodies`), entries paired
+  by id. A success = result with `transactionHash` == the polled hash (case-insensitive), hex `blockNumber`,
+  `status` `"0x1"`. `null` (pending), `0x0` (failed), a mismatch or an error is counted only.
+- **Binding** (`Store.observe_axiom_evm_rpc_arrival`): the only Axiom leg of the run whose window was open at the poll's
+  request with that effective key — the send key `(chainId, hash)`, or the v10.41 replacement key once bound (a bound
+  leg no longer answers to its replaced send key: `replaced`) — anchorRole `order` (never `approve`), not
+  dup/vetoed/window-closed, sent at or before the reply. Writes `_channelArrivals["rpc-receipt"] = {tMs, api:
+  "eth_getTransactionReceipt"}`; first arrival per leg frozen. Timeline: the existing `channelArrivals` entry
+  `{channel: "rpc-receipt", api: "eth_getTransactionReceipt", ms}` (ms from `tOrderOutMs`). Never platform success,
+  `hkL1aMs`, eligibility or anchor; our own 800 ms receipt poll is unchanged and independent (it never passes the hooks).
+- **Diag** (counts only): `axiomEvmRpc.rpc-receipt.<label>` — `polls`, `req.<origin|size|body-shape|batch-size|batch-id|params>`,
+  `resp.<http-status|size|body-shape|id|error|pending|result-shape|hash-mismatch|failed|status-shape>`, and the verdicts
+  `adopted|repeat|no-window|no-leg|ambiguous|ineligible|replaced|before-send` (global and per run).
+- **Not in v10.43**: the provider WSS `eth_subscription` frames on the same host (decrypted, not parsed) and the
+  client-socket rooms `bnb-v2|td` / `sig` / `t`; they are meant to use the same Store method under their own channel.
+- **Tests**: `TestAxiomEvmRpcReceiptV1043` (route/host forms; request and response parsers with every reject label; BSC
+  reply before user-tx recorded and frozen while HK-L1a′ stays the user-tx frame; RH host binds RH only; batch pairing;
+  failed/mismatch/HTTP error/Origin/GET/error replies record nothing; no window, approve leg, unknown hash, before send,
+  window closed between request and reply; replacement Y only after bind, X then `replaced`; nothing of host/path
+  token/cookie/id/receipt body retained); `hk-install.test.mjs` host-form gate over the three units and the overlay.
+
+EU consumer: `rpc-receipt` is a chain-domain arrival of Axiom BSC/Robinhood order legs that supplies the proxy E2E column
+(slot `rpc`); canonical HK push, HK-L1a′ and every ranking/export basis stay on `axiom-user-tx-ws`.
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 

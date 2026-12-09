@@ -24,6 +24,10 @@ WorkingDirectory=/opt/speedex-mitm
 # v10.36：Axiom EVM——精确 host sequencer.mainnet.chain.robinhood.com（Axiom 页 RH 交易的 eth_sendRawTransaction 扇出；
 # 只读 host/path/method/Origin 与内存解码的 tx hash/chainId/nonce，raw/body/header 不持久化）。api.axiom.trade 已含
 # batched-bnb-send-tx / batched-rh-send-tx。只此精确 host，不放行 chain.robinhood.com 其它子域。
+# v10.43：Axiom EVM 页自用 RPC 提供方（QuickNode）的 dot-delimited 标签形 <label>.bsc.quiknode.pro /
+# <label>.robinhood-mainnet.quiknode.pro——页面 eth_getTransactionReceipt 轮询的回执 = toast 数据（channelArrivals
+# rpc-receipt）。URL path 是提供方 token：addon 不读不存，--quiet 使 flow_detail=0（不入 journald）；同 host 的其它
+# JSON-RPC 与 WSS 也被解密但只计数/不解析。不得改成 *.quiknode.pro 或其它链子域。
 # 生产安装本 unit = 扩大解密范围，须先在实验实例验收（docs/hk-operations.md §2）并取得 owner 授权。
 ExecStart=/opt/speedex-mitm/venv/bin/mitmdump \
   --mode regular \
@@ -36,7 +40,7 @@ ExecStart=/opt/speedex-mitm/venv/bin/mitmdump \
   --set body_size_limit=2m \
   --set keep_host_header=false \
   --set block_global=false \
-  --set "allow_hosts=(?:^(.*\\.)?(gmgn\\.ai|ws\\.gmgn\\.ai|web3\\.okx\\.com|wsdexpri\\.okx\\.com|www\\.okx\\.(?:com|ac)|turnkey\\.com|padre\\.gg|binance\\.com|fomo\\.family|relay\\.link)(:\\d+)?$)|(?:^(?:okx\\.(?:bsc-rpc\\.com|(?:rpc|builder)\\.48\\.club|bsc\\.blockrazor\\.xyz|bscnetwork\\.blockrazor\\.io)|(?:frankfurt|hongkong|newyork|tokyo)2?\\.solana\\.blockrazor\\.io|rpc\\.mainnet\\.(?:arc\\.io|chain\\.robinhood\\.com))(:\\d+)?$)|(?:^(?:mainnet\\.(?:hudson|block-engine)\\.jito\\.wtf|sender\\.helius-rpc\\.com|atlas-mainnet\\.helius-rpc\\.com|cashback\\.circular\\.fi|sender\\.lamport\\.dev|(?:nozomi\\.temporal\\.xyz|(?:edge|pit1|ewr1|ash1|lax1|fra2|ams1|lon1|tyo1|sgp1|pit|ewr|ash|lax|fra|ams|lon|tyo|sgp)\\.nozomi\\.temporal\\.xyz))(:\\d+)?$)|(?:^(?:api\\.axiom\\.trade|(?:cluster[a-z0-9-]*|socket[0-9]+)\\.axiom\\.trade|greer-651y13-fast-mainnet\\.helius-rpc\\.com|sequencer\\.mainnet\\.chain\\.robinhood\\.com|(?:lax|nyc|fra|ams|ash|sgp|tyo|lon|syd|uae|chi|dal|sea|lit)\\.lunar-lander\\.hellomoon\\.io)(:\\d+)?$)" \
+  --set "allow_hosts=(?:^(.*\\.)?(gmgn\\.ai|ws\\.gmgn\\.ai|web3\\.okx\\.com|wsdexpri\\.okx\\.com|www\\.okx\\.(?:com|ac)|turnkey\\.com|padre\\.gg|binance\\.com|fomo\\.family|relay\\.link)(:\\d+)?$)|(?:^(?:okx\\.(?:bsc-rpc\\.com|(?:rpc|builder)\\.48\\.club|bsc\\.blockrazor\\.xyz|bscnetwork\\.blockrazor\\.io)|(?:frankfurt|hongkong|newyork|tokyo)2?\\.solana\\.blockrazor\\.io|rpc\\.mainnet\\.(?:arc\\.io|chain\\.robinhood\\.com))(:\\d+)?$)|(?:^(?:mainnet\\.(?:hudson|block-engine)\\.jito\\.wtf|sender\\.helius-rpc\\.com|atlas-mainnet\\.helius-rpc\\.com|cashback\\.circular\\.fi|sender\\.lamport\\.dev|(?:nozomi\\.temporal\\.xyz|(?:edge|pit1|ewr1|ash1|lax1|fra2|ams1|lon1|tyo1|sgp1|pit|ewr|ash|lax|fra|ams|lon|tyo|sgp)\\.nozomi\\.temporal\\.xyz))(:\\d+)?$)|(?:^(?:api\\.axiom\\.trade|(?:cluster[a-z0-9-]*|socket[0-9]+)\\.axiom\\.trade|greer-651y13-fast-mainnet\\.helius-rpc\\.com|sequencer\\.mainnet\\.chain\\.robinhood\\.com|[a-z0-9]+(?:-[a-z0-9]+)*\\.(?:bsc|robinhood-mainnet)\\.quiknode\\.pro|(?:lax|nyc|fra|ams|ash|sgp|tyo|lon|syd|uae|chi|dal|sea|lit)\\.lunar-lander\\.hellomoon\\.io)(:\\d+)?$)" \
   -s /opt/speedex-mitm/speedex_hk_timing.py \
   --quiet
 Restart=always

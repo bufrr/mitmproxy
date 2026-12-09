@@ -143,3 +143,15 @@
 # [raw] 追加部分（与原 regex 作 OR，保留端口和边界锚）：
 # ^(?:sequencer\.mainnet\.chain\.robinhood\.com)(:\d+)?$
 # 不得改成 (.*\.)?chain\.robinhood\.com；扩围前须实验验收证书/ALPN 与 RH send 提交兼容。
+
+# 2026-12-09 Axiom EVM toast 源（v10.43；生产、实验与本机 unit 均列同一标签形）。
+# Axiom 页在 send 后约每 100 ms 以 JSON-RPC eth_getTransactionReceipt(<tx hash>) 轮询自用 RPC 提供方
+#   https://<label>.bsc.quiknode.pro/<token>/（BSC）与 https://<label>.robinhood-mainnet.quiknode.pro/<token>/（RH）；
+#   首个带回执的响应后页面即出成功 banner（三批付费页面侧采集 2026-12-08/09），BSC 上通常早于 bnb-v2|user-tx 帧。
+#   URL path 是提供方 token（凭据级）：addon 不读 path/query，--quiet 使 flow_detail=0；header/body 不入事件/日志/timeline。
+#   addon 只对 Origin https://axiom.trade 的 eth_getTransactionReceipt（单个或 ≤16 批）在内存中配对 id、比对精确 hash
+#   与 status 0x1，记 channelArrivals rpc-receipt；同 host 的 wss（eth_subscription）同被解密，v10.43 不解析。
+# [raw] 追加部分（与原 regex 作 OR，保留端口和边界锚）：
+# ^(?:[a-z0-9]+(?:-[a-z0-9]+)*\.(?:bsc|robinhood-mainnet)\.quiknode\.pro)(:\d+)?$
+# 不得改成 (.*\.)?quiknode\.pro 或其它链子域；扩围前须实验验收证书/ALPN、页面回执轮询与 WSS 兼容、journald 无 URL、
+# 单核资源水位（WSS 订阅帧量）。

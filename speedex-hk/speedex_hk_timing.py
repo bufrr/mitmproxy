@@ -111,6 +111,9 @@ fomo.md + tests/classify-ws.test.mjs 等夹具——改规则同步改本注释�
           (v10.41) BSC sell whose page-signed tx X was replaced on chain by Y (same sender/nonce/to):
           the Y frame binds X's order leg after an eth_getTransactionByHash(Y) proof + recovered-sender
           match (evidence.axiomEvmReplacement; hkL3Ms null).
+          (v10.43) the page's own eth_getTransactionReceipt reply from <label>.bsc.quiknode.pro /
+          <label>.robinhood-mainnet.quiknode.pro (status 0x1, exact hash) = channelArrivals "rpc-receipt"
+          on the order leg (chain-domain arrival: never success / HK-L1a′).
 
 成功判定统一锚纪律：成功状态/hash/id 必须与「请求/响应建立的
 独立锚」（leg._anchor：响应抽取 id、binance 请求体 clientOrderId、fomo 页面出站
@@ -417,7 +420,18 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # diag counter rttPingServed counts it and /health advertises rttPing. Any other method/scheme/host/path, a request
 # body, CONNECT or an HTTPS flow is untouched. Collection, parsing, correlation and adoption are unchanged;
 # schemaVersion unchanged.
-ADDON_VERSION = "2026.12.08-rtt-ping-v10.42"
+# v10.43 (2026-12-09, owner: "find the real axiom bsc toast traffic"): Axiom EVM toast source. The Axiom page polls its
+# own RPC provider (<label>.bsc.quiknode.pro → 56, <label>.robinhood-mainnet.quiknode.pro → 4663; exact dot-delimited
+# host form, decrypted only when allow_hosts carries it) with JSON-RPC eth_getTransactionReceipt(<tx hash>); its success
+# banner follows the first reply that carries the receipt, usually before the bnb-v2|user-tx frame. For each such POST
+# (Origin https://axiom.trade, ≤ 16 KiB, one object or a batch of ≤ 16, typed id pairing) the reply entry whose result
+# is a receipt with transactionHash == the polled hash, a hex blockNumber and status 0x1 records channelArrivals
+# {channel "rpc-receipt", api "eth_getTransactionReceipt"} at the response hook on the Axiom EVM order leg with that exact
+# (chainId, hash) in the run whose window was open at the request (a v10.41 replacement leg answers only to Y once
+# bound); first arrival frozen; status 0x0 / null / mismatch only counted (axiomEvmRpc.rpc-receipt.<label>). Never
+# success, hkL1aMs, eligibility or anchor; independent of our own receipt poll. URL path (provider token), query,
+# headers and bodies are never kept. Other legs, channels and schemaVersion unchanged.
+ADDON_VERSION = "2026.12.09-axiom-evm-rpc-receipt-v10.43"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -1428,6 +1442,29 @@ AXIOM_EVM_REPLACEMENT_LOOKUP_REASONS = ("rpc-error", "not-found", "hash-mismatch
 AXIOM_EVM_REPLACEMENT_CORRELATION = "same-chain+same-sender+same-nonce+same-to"
 AXIOM_EVM_REPLACEMENT_SUCCESS_CORRELATION = "user-tx-room+same-nonce-replacement"
 _HEX_QTY_RE = re.compile(r"0x[0-9a-fA-F]{1,64}")
+# v10.43: the Axiom page's own EVM RPC provider (QuickNode). After the send it polls JSON-RPC
+# eth_getTransactionReceipt(<tx hash>) about every 100 ms and shows its success banner right after the first response
+# that carries the receipt (page-side capture of three funded batches, 2026-12-08/09). Host "<label>.bsc.quiknode.pro"
+# (chainId 56) / "<label>.robinhood-mainnet.quiknode.pro" (4663); the URL path is the provider's token and is never
+# read, kept or logged. Addon dispatch by this exact dot-delimited host form only; decryption still needs the same form
+# in allow_hosts (without it the flow is tunnelled and the arrival is simply absent).
+AXIOM_EVM_RPC_HOST_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(bsc|robinhood-mainnet)\.quiknode\.pro")
+AXIOM_EVM_RPC_HOST_CHAIN_IDS = {"bsc": 56, "robinhood-mainnet": 4663}
+AXIOM_EVM_RPC_RECEIPT_CHANNEL = "rpc-receipt"
+AXIOM_EVM_RPC_RECEIPT_METHOD = "eth_getTransactionReceipt"
+AXIOM_EVM_RPC_REQ_MAX = 16384
+AXIOM_EVM_RPC_RESP_MAX = 262144  # = stream_large_bodies: a bigger (streamed) reply has no body here
+AXIOM_EVM_RPC_BATCH_MAX = 16
+# Fixed diag labels (axiomEvmRpc.<channel>.<label>, counts only, no values): request rejects, response outcomes that
+# are not a success, and the Store verdicts of a successful receipt.
+AXIOM_EVM_RPC_REQ_REJECTS = ("origin", "size", "body-shape", "batch-size", "batch-id", "params")
+AXIOM_EVM_RPC_RESP_REJECTS = (
+    "http-status", "size", "body-shape", "id", "error", "pending", "result-shape", "hash-mismatch", "failed",
+    "status-shape",
+)
+AXIOM_EVM_RPC_VERDICTS = ("adopted", "repeat", "no-window", "no-leg", "ambiguous", "ineligible", "replaced",
+                          "before-send")
+_AXIOM_EVM_RPC_META = "speedex_axiom_evm_rpc"
 
 
 def _axiom_evm_spawn(fn, *args):
@@ -1554,6 +1591,135 @@ def _axiom_evm_send_txs(transport, headers, body):
             return ("unproven", [], "route-chain")
         out.append(facts)
     return ("ok", out, None)
+
+
+def _axiom_evm_rpc_route(host, method):
+    """v10.43: exact provider host form + POST → chainId (56 | 4663) or None. The path (provider token) is not read."""
+    if method != "POST":
+        return None
+    m = AXIOM_EVM_RPC_HOST_RE.fullmatch(host or "")
+    return AXIOM_EVM_RPC_HOST_CHAIN_IDS[m.group(1)] if m else None
+
+
+def _rpc_id_key(v):
+    """A JSON-RPC id this parser pairs on (int that is not a bool, or a 1..64-char string), typed; else None."""
+    if isinstance(v, int) and not isinstance(v, bool):
+        return ("i", v)
+    if isinstance(v, str) and 0 < len(v) <= 64:
+        return ("s", v)
+    return None
+
+
+def _axiom_evm_rpc_receipt_items(chain_id, headers, body):
+    """v10.43: in-memory parse of one JSON-RPC POST to the Axiom page's EVM provider → (items, reason).
+
+    items = [(idKey, (chainId, lowercase hash)), …] for its eth_getTransactionReceipt calls (one JSON-RPC 2.0 object or
+    a batch of ≤ AXIOM_EVM_RPC_BATCH_MAX). A body without that method name is not a receipt poll: ([], None), not
+    counted. Rejects ([], reason in AXIOM_EVM_RPC_REQ_REJECTS): Origin not exactly https://axiom.trade, size, not
+    JSON-RPC 2.0 with a pairable id, batch size, a duplicate id, receipt params not [0x + 64 hex]. Nothing is kept."""
+    if not isinstance(body, (bytes, bytearray)) or AXIOM_EVM_RPC_RECEIPT_METHOD.encode() not in body:
+        return [], None
+    try:
+        origin = headers.get("origin")
+    except Exception:
+        origin = None
+    if origin != AXIOM_ORIGIN:
+        return [], "origin"
+    if len(body) > AXIOM_EVM_RPC_REQ_MAX:
+        return [], "size"
+    try:
+        obj = json.loads(bytes(body).decode("utf-8"))
+    except Exception:
+        return [], "body-shape"
+    calls = obj if isinstance(obj, list) else [obj]
+    if not 1 <= len(calls) <= AXIOM_EVM_RPC_BATCH_MAX:
+        return [], "batch-size"
+    items, seen = [], set()
+    for c in calls:
+        k = _rpc_id_key(c.get("id")) if isinstance(c, dict) else None
+        if k is None or c.get("jsonrpc") != "2.0":
+            return [], "body-shape"
+        if k in seen:
+            return [], "batch-id"
+        seen.add(k)
+        if c.get("method") != AXIOM_EVM_RPC_RECEIPT_METHOD:
+            continue
+        params = c.get("params")
+        if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], str) \
+                or _AXIOM_EVM_HASH_RE.fullmatch(params[0]) is None:
+            return [], "params"
+        items.append((k, (chain_id, params[0].lower())))
+    return items, None
+
+
+def _response_bytes(resp):
+    """Response body as bytes (content-encoding decoded), in memory only, never retained; None when unavailable
+    (a streamed body, an undecodable encoding)."""
+    try:
+        b = getattr(resp, "content", None)
+    except Exception:
+        return None
+    if isinstance(b, (bytes, bytearray)):
+        return bytes(b)
+    try:
+        t = resp.get_text()
+    except Exception:
+        return None
+    return t.encode("utf-8") if isinstance(t, str) else None
+
+
+def _axiom_evm_rpc_receipt_outcomes(items, code, body):
+    """v10.43: the provider's reply to a parsed receipt poll → (keys, labels).
+
+    keys: the polled (chainId, hash) whose reply entry (same JSON-RPC id, jsonrpc 2.0) has a receipt result with
+    transactionHash == that hash, a hex blockNumber and status "0x1". labels: one AXIOM_EVM_RPC_RESP_REJECTS label per
+    polled item that is not such a receipt ("pending" = result null, "failed" = status 0x0), or a single label when the
+    reply cannot be paired at all (HTTP status, size, shape, duplicate ids). The body is never kept."""
+    if code != 200:
+        return [], ["http-status"]
+    if not isinstance(body, (bytes, bytearray)) or not 2 <= len(body) <= AXIOM_EVM_RPC_RESP_MAX:
+        return [], ["size"]
+    try:
+        obj = json.loads(bytes(body).decode("utf-8"))
+    except Exception:
+        return [], ["body-shape"]
+    by_id = {}
+    for e in (obj if isinstance(obj, list) else [obj]):
+        if not isinstance(e, dict) or e.get("jsonrpc") != "2.0":
+            return [], ["body-shape"]
+        k = _rpc_id_key(e.get("id"))
+        if k is None:
+            continue  # e.g. an id-null parse error: pairs with no poll
+        if k in by_id:
+            return [], ["body-shape"]
+        by_id[k] = e
+    keys, labels = [], []
+    for k, key in items:
+        e = by_id.get(k)
+        if e is None:
+            labels.append("id")
+            continue
+        if e.get("error") is not None or "result" not in e:
+            labels.append("error")
+            continue
+        res = e["result"]
+        if res is None:
+            labels.append("pending")
+            continue
+        if not isinstance(res, dict) or not isinstance(res.get("blockNumber"), str) \
+                or _HEX_QTY_RE.fullmatch(res["blockNumber"]) is None:
+            labels.append("result-shape")
+            continue
+        th = res.get("transactionHash")
+        if not isinstance(th, str) or th.lower() != key[1]:
+            labels.append("hash-mismatch")
+            continue
+        status = res.get("status")
+        if status == "0x1":
+            keys.append(key)
+        else:
+            labels.append("failed" if status == "0x0" else "status-shape")
+    return keys, labels
 
 
 def _j(payload):
@@ -6004,6 +6170,53 @@ class Store:
             "host": host, "sha": frame_sha,
         })
 
+    # ── v10.43 Axiom EVM page RPC confirmation (toast source) ─────────────────
+    def note_axiom_evm_rpc(self, window, t_obs, channel, label, n=1):
+        """v10.43: count one fixed label of an Axiom EVM page-RPC channel (axiomEvmRpc.<channel>.<label>), globally
+        and on the window's run while it is open. Counts only: no value, no leg, no event."""
+        with self.lock:
+            rid = self._axiom_window_locked(window, t_obs)
+            key = f"axiomEvmRpc.{channel}.{label}"
+            self.diag[key] += n
+            if rid:
+                self.run_diag[rid][key] += n
+
+    def observe_axiom_evm_rpc_arrival(self, window, t_req, key, channel, api, t_obs):
+        """v10.43: a page-side confirmation of the exact Axiom EVM tx `key` (chainId, lowercase hash), seen at the
+        proxy at t_obs → chain-domain arrival `channel` on that tx's order leg: `_channelArrivals[channel] = {tMs, api}`
+        (the shape note_channel_arrival writes; first arrival per leg and channel frozen). The leg must be the only
+        Axiom leg of the run whose window was open at the poll's request (t_req) with that effective key — the send key,
+        or the same-nonce replacement key once bound (v10.41; a bound leg no longer answers to its replaced send key)
+        — anchorRole order (never approve), not dup/vetoed/window-closed, sent at or before t_obs. Never platform
+        success, hkL1aMs, eligibility or anchor. → verdict in AXIOM_EVM_RPC_VERDICTS, counted per channel."""
+        with self.lock:
+            rid = self._axiom_window_locked(window, t_req)
+            hits = [
+                leg for leg in (self.legs.get(rid, []) if rid else [])
+                if leg.get("platform") == AXIOM_PLATFORM
+                and key in (leg.get("_axiomEvmKey"), leg.get("_axiomEvmReplacementKey"))
+            ]
+            leg = hits[0] if len(hits) == 1 else None
+            if rid is None:
+                verdict = "no-window"
+            elif leg is None:
+                verdict = "no-leg" if not hits else "ambiguous"
+            elif leg.get("windowClosed") or leg.get("_anchorVeto") or leg.get("dup") \
+                    or leg.get("anchorRole") != "order":
+                verdict = "ineligible"
+            elif leg.get("_axiomEvmReplacementKey") not in (None, key):
+                verdict = "replaced"
+            elif not isinstance(leg.get("tOrderOutMs"), (int, float)) or t_obs < leg["tOrderOutMs"]:
+                verdict = "before-send"
+            elif channel in (leg.get("_channelArrivals") or {}):
+                verdict = "repeat"
+            else:
+                leg.setdefault("_channelArrivals", {})[channel] = {"tMs": t_obs, "api": api}
+                self.diag["chainChannelArrivals"] = self.diag.get("chainChannelArrivals", 0) + 1
+                verdict = "adopted"
+            self._axiom_diag_locked(rid, f"axiomEvmRpc.{channel}.{verdict}")
+            return verdict
+
     # ── v10.41 Axiom EVM same-nonce replacement ───────────────────────────────
     def _axiom_evm_replacement_diag_locked(self, rid, key):
         """Global + per-run counter; a run that is already pruned gets no per-run entry back."""
@@ -7998,6 +8211,11 @@ class SpeedexHkTiming:
             self._handle_axiom_evm_send(flow, window, axiom_evm_transport, host, path, t_obs, t_wall, t_wall_ms)
             return
 
+        rpc_chain_id = _axiom_evm_rpc_route(host, method)
+        if rpc_chain_id:
+            self._handle_axiom_evm_rpc_request(flow, window, rpc_chain_id, t_obs)
+            return
+
         axiom_transport = _axiom_send_route(host, path, method)
         if axiom_transport:
             self._handle_axiom_send(flow, window, axiom_transport, host, path, t_obs, t_wall, t_wall_ms)
@@ -8207,6 +8425,37 @@ class SpeedexHkTiming:
             flow.metadata["speedex_axiom_evm_legs"] = legs
             flow.metadata["speedex_axiom_send"] = {"transport": transport}
 
+    @staticmethod
+    def _handle_axiom_evm_rpc_request(flow, window, chain_id, t_obs):
+        """v10.43: a POST to the Axiom page's EVM provider (exact host form already matched). Only the JSON-RPC ids and
+        polled (chainId, hash) of its eth_getTransactionReceipt calls go into flow.metadata, for this flow's own reply;
+        the path (provider token), query, headers and body are never kept."""
+        body = _request_bytes(flow.request)
+        items, reason = _axiom_evm_rpc_receipt_items(chain_id, getattr(flow.request, "headers", {}), body)
+        body = None
+        if reason:
+            STORE.note_axiom_evm_rpc(window, t_obs, AXIOM_EVM_RPC_RECEIPT_CHANNEL, "req." + reason)
+        elif items:
+            STORE.note_axiom_evm_rpc(window, t_obs, AXIOM_EVM_RPC_RECEIPT_CHANNEL, "polls", len(items))
+            flow.metadata[_AXIOM_EVM_RPC_META] = {"window": window, "tReq": t_obs, "items": items}
+
+    @staticmethod
+    def _handle_axiom_evm_rpc_response(flow, meta, t_obs):
+        """v10.43: pair the provider's reply with this flow's receipt polls (by JSON-RPC id); each successful receipt is
+        offered to its order leg as the rpc-receipt arrival at this hook's entry time. Body in memory only."""
+        try:
+            code = int(getattr(flow.response, "status_code", None))
+        except (TypeError, ValueError):
+            code = None
+        body = _response_bytes(flow.response) if code == 200 else None
+        keys, labels = _axiom_evm_rpc_receipt_outcomes(meta["items"], code, body)
+        body = None
+        for label in labels:
+            STORE.note_axiom_evm_rpc(meta["window"], meta["tReq"], AXIOM_EVM_RPC_RECEIPT_CHANNEL, "resp." + label)
+        for key in keys:
+            STORE.observe_axiom_evm_rpc_arrival(meta["window"], meta["tReq"], key, AXIOM_EVM_RPC_RECEIPT_CHANNEL,
+                                                AXIOM_EVM_RPC_RECEIPT_METHOD, t_obs)
+
     def response(self, flow):
         if flow.metadata.get(_RTT_PING_FLAG):
             return  # v10.42 回声应答：无采集
@@ -8230,6 +8479,11 @@ class SpeedexHkTiming:
                     _WS_SNIFF_PENDING[cid] = _WsSniff(relay_host, ext)
                     STORE.note_frame_diag(f"wsSniff.{relay_host}")
                     _WS_SNIFF_STATS[f"registered.{relay_host}"] += 1
+            return
+
+        rpc_meta = flow.metadata.get(_AXIOM_EVM_RPC_META)
+        if rpc_meta:
+            self._handle_axiom_evm_rpc_response(flow, rpc_meta, t_obs)
             return
 
         swaps_meta = flow.metadata.get("speedex_fomo_swaps")

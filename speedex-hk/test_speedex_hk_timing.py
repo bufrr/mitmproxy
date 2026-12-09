@@ -1504,7 +1504,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.42"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.43"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7300,7 +7300,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.08-rtt-ping-v10.42")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.09-axiom-evm-rpc-receipt-v10.43")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11696,7 +11696,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.08-rtt-ping-v10.42")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-evm-rpc-receipt-v10.43")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12206,7 +12206,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.08-rtt-ping-v10.42")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-axiom-evm-rpc-receipt-v10.43")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -13899,6 +13899,290 @@ class TestAxiomEvmReplacementV1041(unittest.TestCase):
             self.assertFalse({"_recover", "_axiomEvmRecover", "_axiomEvmFrom", "r", "s", "raw", "rawTx"} & set(x_))
         self.assertEqual(set(A.STORE.timeline(self.run, full=True)["legs"][0]) & {"_axiomEvmRecover", "_axiomEvmTo"},
                          set())
+
+
+class TestAxiomEvmRpcReceiptV1043(unittest.TestCase):
+    """v10.43: the Axiom page's own JSON-RPC eth_getTransactionReceipt poll to its provider (<label>.bsc.quiknode.pro /
+    <label>.robinhood-mainnet.quiknode.pro) → chain-domain arrival "rpc-receipt" on the order leg of that exact
+    (chainId, hash), at the response hook, first arrival frozen. Hosts, provider path token, ids and receipts are
+    synthetic; txs are signed with the throwaway test key."""
+
+    BSC_HOST = "synthetic-label-one.bsc.quiknode.pro"
+    RH_HOST = "synthetic-label-two.robinhood-mainnet.quiknode.pro"
+    TOKEN_PATH = "/" + "9f" * 16 + "/"  # synthetic provider token (path segment): must never be kept
+    COOKIE = TestAxiomEvm.COOKIE
+    setUp = TestAxiomEvm.setUp
+    open = TestAxiomEvm.open
+    post = TestAxiomEvm.post
+    legs = TestAxiomEvm.legs
+    rows = TestAxiomEvm.rows
+    swap = TestAxiomEvmPushV1038.swap
+    frame_obj = TestAxiomEvmPushV1038.frame_obj
+    frame = TestAxiomEvmPushV1038.frame
+    USER = TestAxiomEvmPushV1038.USER
+    PAIR = TestAxiomEvmPushV1038.PAIR
+    TOKEN = TestAxiomEvmPushV1038.TOKEN
+
+    @staticmethod
+    def call(h, rpc_id=1, method="eth_getTransactionReceipt"):
+        return {"method": method, "params": [h], "id": rpc_id, "jsonrpc": "2.0"}
+
+    @staticmethod
+    def receipt(h, status="0x1", **over):
+        out = {"transactionHash": h, "status": status, "blockNumber": "0x2dc6c0b", "blockHash": "0x" + "4b" * 32,
+               "transactionIndex": "0x3", "from": "0x" + "c1" * 20, "to": "0x" + "7a" * 20, "logs": [],
+               "gasUsed": "0x2f0a1", "effectiveGasPrice": "0x3b9aca00", "type": "0x2"}
+        out.update(over)
+        return out
+
+    def poll(self, req, resp, host=None, origin="https://axiom.trade", code=200, respond=True, method="POST"):
+        """One provider POST through the hooks: request at the current clock, reply at the clock when respond."""
+        headers = {"content-type": "application/json", "cookie": self.COOKIE}
+        if origin is not None:
+            headers["origin"] = origin
+        f = FakeFlow(host or self.BSC_HOST, self.TOKEN_PATH, method, headers=headers, status_code=code)
+        f.request.content = (json.dumps(req) if not isinstance(req, (str, bytes)) else req)
+        if isinstance(f.request.content, str):
+            f.request.content = f.request.content.encode()
+        A.addons[0].request(f)
+        if respond:
+            f.response.content = (json.dumps(resp) if not isinstance(resp, (str, bytes)) else resp)
+            if isinstance(f.response.content, str):
+                f.response.content = f.response.content.encode()
+            A.addons[0].response(f)
+        return f
+
+    def reply(self, rpc_id, result):
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+
+    def rdiag(self, label):
+        return A.STORE.diag.get("axiomEvmRpc.rpc-receipt." + label, 0)
+
+    def arrivals(self, leg):
+        return leg.get("_channelArrivals") or {}
+
+    # ── parser ──
+    def test_route_and_request_parse(self):
+        self.assertEqual(A._axiom_evm_rpc_route(self.BSC_HOST, "POST"), 56)
+        self.assertEqual(A._axiom_evm_rpc_route(self.RH_HOST, "POST"), 4663)
+        for host, method in [(self.BSC_HOST, "GET"), (self.BSC_HOST, "OPTIONS"), ("bsc.quiknode.pro", "POST"),
+                             ("x.bsc.quiknode.pro.evil.example", "POST"), ("a.b.bsc.quiknode.pro", "POST"),
+                             ("x.eth.quiknode.pro", "POST"), ("x.robinhood.quiknode.pro", "POST"),
+                             ("-x.bsc.quiknode.pro", "POST"), ("x_y.bsc.quiknode.pro", "POST"),
+                             ("x.bsc.quiknode.pro:443", "POST"), ("api.axiom.trade", "POST"), (None, "POST")]:
+            with self.subTest(host=host, method=method):
+                self.assertIsNone(A._axiom_evm_rpc_route(host, method))
+        h = "0x" + "AB" * 32
+        hdr = FakeHeaders({"origin": "https://axiom.trade"})
+        enc = lambda o: json.dumps(o).encode()
+        self.assertEqual(A._axiom_evm_rpc_receipt_items(56, hdr, enc(self.call(h, 7))), ([(("i", 7), (56, h.lower()))], None))
+        batch = [self.call(h, "a"), {"method": "eth_blockNumber", "params": [], "id": 2, "jsonrpc": "2.0"},
+                 self.call("0x" + "cd" * 32, 3)]
+        self.assertEqual(A._axiom_evm_rpc_receipt_items(4663, hdr, enc(batch)),
+                         ([(("s", "a"), (4663, h.lower())), (("i", 3), (4663, "0x" + "cd" * 32))], None))
+        # not a receipt poll: not counted, nothing kept (whatever the Origin)
+        for body in (enc({"method": "eth_blockNumber", "params": [], "id": 1, "jsonrpc": "2.0"}), b"", None, b"x" * 20000):
+            self.assertEqual(A._axiom_evm_rpc_receipt_items(56, FakeHeaders({}), body), ([], None))
+        rejects = [
+            ("origin", FakeHeaders({"origin": "https://evil.example"}), enc(self.call(h))),
+            ("origin", FakeHeaders({}), enc(self.call(h))),
+            ("size", hdr, enc([self.call(h, i) for i in range(16)]) + b" " * 16384),
+            ("body-shape", hdr, b"{eth_getTransactionReceipt"),
+            ("body-shape", hdr, enc({**self.call(h), "jsonrpc": "1.0"})),
+            ("body-shape", hdr, enc({**self.call(h), "id": None})),
+            ("body-shape", hdr, enc({**self.call(h), "id": True})),
+            ("body-shape", hdr, enc({**self.call(h), "id": "x" * 65})),
+            ("body-shape", hdr, enc([self.call(h), "eth_getTransactionReceipt"])),
+            ("batch-size", hdr, enc([self.call(h, i) for i in range(17)])),
+            ("batch-id", hdr, enc([self.call(h, 1), self.call("0x" + "cd" * 32, 1)])),
+            ("params", hdr, enc({**self.call(h), "params": [h, "latest"]})),
+            ("params", hdr, enc({**self.call(h), "params": ["0x" + "ab" * 31]})),
+            ("params", hdr, enc({**self.call(h), "params": "0x" + "ab" * 32})),
+            ("params", hdr, enc({**self.call(h), "params": [{"hash": h}]})),
+        ]
+        for reason, headers, body in rejects:
+            with self.subTest(reason=reason, body=body[:40]):
+                self.assertIn(reason, A.AXIOM_EVM_RPC_REQ_REJECTS)
+                self.assertEqual(A._axiom_evm_rpc_receipt_items(56, headers, body), ([], reason))
+        # a string id and an int id of the same text are different ids
+        self.assertEqual(len(A._axiom_evm_rpc_receipt_items(56, hdr, enc([self.call(h, 1), self.call(h, "1")]))[0]), 2)
+
+    def test_response_outcomes(self):
+        h, g = "0x" + "ab" * 32, "0x" + "cd" * 32
+        k_h, k_g = (56, h), (56, g)
+        items = [(("i", 1), k_h)]
+        enc = lambda o: json.dumps(o).encode()
+        out = A._axiom_evm_rpc_receipt_outcomes
+        self.assertEqual(out(items, 200, enc(self.reply(1, self.receipt(h.upper().replace("0X", "0x"))))), ([k_h], []))
+        cases = [
+            ("http-status", 429, enc(self.reply(1, self.receipt(h)))),
+            ("http-status", None, enc(self.reply(1, self.receipt(h)))),
+            ("size", 200, None),
+            ("size", 200, b"{"),
+            ("size", 200, enc(self.reply(1, self.receipt(h, logs=["x" * 300000])))),
+            ("body-shape", 200, b"not json"),
+            ("body-shape", 200, enc({"id": 1, "result": self.receipt(h)})),
+            ("body-shape", 200, enc([self.reply(1, self.receipt(h)), self.reply(1, None)])),
+            ("id", 200, enc(self.reply(2, self.receipt(h)))),
+            ("id", 200, enc(self.reply("1", self.receipt(h)))),
+            ("error", 200, enc({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "x"}})),
+            ("error", 200, enc({"jsonrpc": "2.0", "id": 1})),
+            ("pending", 200, enc(self.reply(1, None))),
+            ("result-shape", 200, enc(self.reply(1, "0x1"))),
+            ("result-shape", 200, enc(self.reply(1, self.receipt(h, blockNumber=None)))),
+            ("result-shape", 200, enc(self.reply(1, self.receipt(h, blockNumber="pending")))),
+            ("hash-mismatch", 200, enc(self.reply(1, self.receipt(g)))),
+            ("hash-mismatch", 200, enc(self.reply(1, self.receipt(h, transactionHash=None)))),
+            ("failed", 200, enc(self.reply(1, self.receipt(h, "0x0")))),
+            ("status-shape", 200, enc(self.reply(1, self.receipt(h, "0x01")))),
+            ("status-shape", 200, enc(self.reply(1, self.receipt(h, 1)))),
+            ("status-shape", 200, enc(self.reply(1, self.receipt(h, status=None)))),
+        ]
+        for label, code, body in cases:
+            with self.subTest(label=label, code=code):
+                self.assertIn(label, A.AXIOM_EVM_RPC_RESP_REJECTS)
+                self.assertEqual(out(items, code, body), ([], [label]))
+        # batch: paired by id in any order; an id-null entry pairs with nothing; one label per non-success item
+        both = [(("i", 1), k_h), (("s", "b"), k_g)]
+        self.assertEqual(out(both, 200, enc([{"jsonrpc": "2.0", "id": None, "error": {"code": -32700}},
+                                             self.reply("b", self.receipt(g)), self.reply(1, None)])), ([k_g], ["pending"]))
+        self.assertEqual(out(both, 200, enc(self.reply(1, self.receipt(h)))), ([k_h], ["id"]))
+
+    # ── adoption ──
+    def test_bsc_receipt_reply_is_the_arrival_before_user_tx(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, h, _ = self.swap(56, 4)
+        t0 = leg["tOrderOutMs"]
+        self.clock += 700
+        self.poll(self.call(h, 41), self.reply(41, None))  # not mined yet
+        self.clock += 100
+        f = self.poll(self.call(h, 42), None, respond=False)
+        self.clock += 12.5  # reply lands 12.5 ms after the request reached the proxy
+        t_reply = self.clock
+        f.response.content = json.dumps(self.reply(42, self.receipt(h))).encode()
+        A.addons[0].response(f)
+        self.assertEqual(self.arrivals(leg), {"rpc-receipt": {"tMs": t_reply, "api": "eth_getTransactionReceipt"}})
+        self.assertIsNone(leg["tSuccessPushMs"], "an arrival, never platform success")
+        self.clock += 30
+        self.frame(self.frame_obj(h))  # the user-tx frame 30 ms later is still the platform success
+        self.assertEqual(leg["tSuccessPushMs"], self.clock)
+        self.clock += 100
+        self.poll(self.call(h, 43), self.reply(43, self.receipt(h)))  # later replies: frozen
+        self.assertEqual(self.arrivals(leg)["rpc-receipt"]["tMs"], t_reply)
+        self.assertEqual((self.rdiag("polls"), self.rdiag("resp.pending"), self.rdiag("adopted"), self.rdiag("repeat"),
+                          A.STORE.run_diag[self.run]["axiomEvmRpc.rpc-receipt.adopted"]), (3, 1, 1, 1, 1))
+        A.STORE.mark_close(self.run)
+        row = self.rows()[0]
+        self.assertEqual(row["channelArrivals"], [{"channel": "rpc-receipt", "api": "eth_getTransactionReceipt",
+                                                    "ms": round(t_reply - t0, 1)}])
+        self.assertEqual((row["hkL1aMs"], row["evidence"]["success"]["channel"]),
+                         (round(t_reply + 30 - t0, 1), "axiom-user-tx-ws"), "HK-L1a′ stays the user-tx frame")
+        self.assertEqual(self.polls, [h], "our own receipt poll is unchanged and independent")
+
+    def test_rh_host_binds_rh_leg_only(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}, {"platform": "axiom", "chain": "robinhood",
+                                                                      "rounds": 1}])
+        leg_b, h_b, _ = self.swap(56, 4)
+        leg_r, h_r, _ = self.swap(4663, 2)
+        self.clock += 400
+        self.poll(self.call(h_b), self.reply(1, self.receipt(h_b)), host=self.RH_HOST)  # BSC hash on the RH provider
+        self.poll(self.call(h_r), self.reply(1, self.receipt(h_r)), host=self.BSC_HOST)  # and the reverse
+        self.assertEqual((self.arrivals(leg_b), self.arrivals(leg_r), self.rdiag("no-leg")), ({}, {}, 2))
+        self.poll(self.call(h_r, 5), self.reply(5, self.receipt(h_r)), host=self.RH_HOST)
+        self.assertEqual(self.arrivals(leg_r)["rpc-receipt"]["tMs"], self.clock)
+        self.assertEqual(self.arrivals(leg_b), {})
+
+    def test_batch_poll_binds_each_hash(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 2}])
+        leg, h, _ = self.swap(56, 4)
+        leg2, h2, _ = self.swap(56, 5)
+        self.clock += 300
+        self.poll([self.call(h, 1), {"method": "eth_blockNumber", "params": [], "id": 2, "jsonrpc": "2.0"},
+                   self.call(h2, 3)],
+                  [self.reply(3, self.receipt(h2)), self.reply(2, "0x2dc6c0b"), self.reply(1, self.receipt(h))])
+        for x in (leg, leg2):
+            self.assertEqual(self.arrivals(x)["rpc-receipt"]["tMs"], self.clock)
+        self.assertEqual((self.rdiag("polls"), self.rdiag("adopted")), (2, 2))
+
+    def test_non_success_replies_record_nothing(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, h, _ = self.swap(56, 4)
+        self.clock += 300
+        self.poll(self.call(h), self.reply(1, self.receipt(h, "0x0")))  # reverted: never a success source
+        self.poll(self.call(h, 2), self.reply(2, self.receipt("0x" + "ef" * 32)))
+        self.poll(self.call(h, 3), self.reply(3, self.receipt(h)), code=502)
+        self.poll(self.call(h, 4), self.reply(4, self.receipt(h)), origin=None)
+        self.poll(self.call(h, 5), self.reply(5, self.receipt(h)), origin="https://evil.example")
+        self.poll(self.call(h, 6), self.reply(6, self.receipt(h)), method="GET")
+        self.poll(self.call(h, 7), {"jsonrpc": "2.0", "id": 7, "error": {"code": -32005, "message": "limit"}})
+        self.assertEqual(self.arrivals(leg), {})
+        self.assertEqual([self.rdiag(k) for k in ("resp.failed", "resp.hash-mismatch", "resp.http-status",
+                                                  "req.origin", "resp.error", "adopted")], [1, 1, 1, 2, 1, 0])
+
+    def test_gates_window_approve_before_send_and_unknown_hash(self):
+        self.poll(self.call("0x" + "ab" * 32), self.reply(1, self.receipt("0x" + "ab" * 32)))  # no window open
+        self.assertEqual(A.STORE.diag.get("axiomEvmRpc.rpc-receipt.polls", 0), 0, "no window: not even counted")
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        raw_a, h_a = _evm_type2_tx(56, 3, _APPROVE_DATA)
+        self.post("axiom-bnb-api", [raw_a])
+        appr = next(x for x in self.legs() if x["txHash"] == h_a)
+        leg, h, _ = self.swap(56, 4)
+        self.clock += 200
+        self.poll(self.call(h_a), self.reply(1, self.receipt(h_a)))  # approve leg: never
+        self.poll(self.call("0x" + "ef" * 32), self.reply(1, self.receipt("0x" + "ef" * 32)))  # not our tx
+        self.assertEqual((self.arrivals(appr), self.rdiag("ineligible"), self.rdiag("no-leg")), ({}, 1, 1))
+        # a reply observed before the send's request hook (clock skew in a synthetic replay) is not adopted
+        f = self.poll(self.call(h, 9), None, respond=False)
+        leg["tOrderOutMs"] = self.clock + 5
+        f.response.content = json.dumps(self.reply(9, self.receipt(h))).encode()
+        A.addons[0].response(f)
+        self.assertEqual((self.arrivals(leg), self.rdiag("before-send")), ({}, 1))
+        leg["tOrderOutMs"] = self.clock - 200
+        # the window closes between the poll's request and its reply → the run's window, not any other
+        f = self.poll(self.call(h, 10), None, respond=False)
+        A.STORE.mark_close(self.run)
+        self.clock += 15
+        f.response.content = json.dumps(self.reply(10, self.receipt(h))).encode()
+        A.addons[0].response(f)
+        self.assertEqual((self.arrivals(leg), self.rdiag("no-window")), ({}, 1))
+
+    def test_replacement_leg_answers_to_y_only_after_bind(self):
+        # the v10.41 harness (its Store, its patched clock t.clock and synchronous resolver) drives this test
+        t = TestAxiomEvmReplacementV1041("test_bsc_sell_binds_same_nonce_replacement")
+        t.setUp()
+        try:
+            t.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+            leg, x, _ = t.sell(7)
+            t.clock += 300
+            # Y's reply before the bind: no leg (fail closed, never a guessed bind)
+            self.poll(self.call(t.Y), self.reply(1, self.receipt(t.Y)))
+            self.assertEqual((self.arrivals(leg), self.rdiag("no-leg")), ({}, 1))
+            t.clock += 600
+            t.lookup = t.ytx(7)
+            t.y_frame()
+            self.assertEqual(leg["_axiomEvmReplacementKey"], (56, t.Y))
+            t.clock += 40
+            self.poll(self.call(x, 2), self.reply(2, self.receipt(x)))  # X's receipt can no longer be this leg's
+            self.assertEqual((self.arrivals(leg), self.rdiag("replaced")), ({}, 1))
+            t.clock += 10
+            self.poll(self.call(t.Y, 3), self.reply(3, self.receipt(t.Y)))
+            self.assertEqual(self.arrivals(leg)["rpc-receipt"]["tMs"], t.clock)
+        finally:
+            t.doCleanups()
+
+    def test_nothing_sensitive_is_kept(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, h, raw = self.swap(56, 4)
+        self.clock += 300
+        f = self.poll(self.call(h, "rpc-id-synthetic-77"), self.reply("rpc-id-synthetic-77", self.receipt(h)))
+        self.assertEqual(set(f.metadata[A._AXIOM_EVM_RPC_META]), {"window", "tReq", "items"})
+        A.STORE.mark_close(self.run)
+        dump = json.dumps([A.STORE.timeline(self.run, full=True), A.STORE.diag, dict(A.STORE.run_diag),
+                           A.STORE.events.get(self.run, [])], default=str)
+        for value in (self.BSC_HOST, "quiknode", self.TOKEN_PATH.strip("/"), self.COOKIE, "rpc-id-synthetic-77",
+                      "4b" * 32, "effectiveGasPrice"):
+            self.assertNotIn(value, dump)
+        self.assertIn("rpc-receipt", dump)
 
 
 class TestAxiomSolanaEvidenceKeys(unittest.TestCase):

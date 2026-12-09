@@ -348,3 +348,25 @@ test('Axiom EVM v10.36：生产/实验/overlay 放行精确 sequencer.mainnet.ch
   assert.ok(overlay.includes(String.raw`^(?:sequencer\.mainnet\.chain\.robinhood\.com)(:\d+)?$`),
     'overlay 缺带边界/端口的 Axiom EVM sequencer regex');
 });
+
+test('Axiom EVM v10.43：生产/实验/本机 unit 与 overlay 放行 Axiom 页 RPC 提供方标签形 <label>.(bsc|robinhood-mainnet).quiknode.pro（无 quiknode 通配）', () => {
+  const accepted = ['synthetic-label-one.bsc.quiknode.pro', 'abc.robinhood-mainnet.quiknode.pro', 'a1-b2-c3.bsc.quiknode.pro'];
+  const rejected = [
+    'quiknode.pro', 'bsc.quiknode.pro', 'x.eth.quiknode.pro', 'x.robinhood.quiknode.pro', 'a.b.bsc.quiknode.pro',
+    '-x.bsc.quiknode.pro', 'x-.bsc.quiknode.pro', 'x_y.bsc.quiknode.pro', 'x.bsc.quiknode.pro.evil.example',
+    'x.bsc.quiknode.pro.evil.example:443', 'x.bsc-quiknode.pro', 'x.bscxquiknode.pro', 'x.bsc.quiknode.pro:443x',
+  ];
+  const units = ['speedex-mitm.service', 'speedex-mitm-exp.service', 'speedex-mitm-local.service'];
+  for (const rel of units.map((u) => `deploy/hk-proxy/${u}`)) {
+    const raw = readSource(rel).match(/--set "allow_hosts=([^"]+)"/)?.[1];
+    assert.ok(raw, `${rel} 缺 allow_hosts 行`);
+    assert.ok(raw.includes(String.raw`[a-z0-9]+(?:-[a-z0-9]+)*\\.(?:bsc|robinhood-mainnet)\\.quiknode\\.pro`), `${rel} 缺 quiknode 标签形`);
+    assert.ok(!raw.includes(String.raw`.*\\.quiknode`), `${rel} 不得通配 quiknode.pro`);
+    const allow = new RegExp(raw.replace(/\\\\/g, '\\'));
+    for (const h of accepted) for (const x of [h, `${h}:443`]) assert.ok(allow.test(x), `${rel} 未命中 ${x}`);
+    for (const h of rejected) assert.ok(!allow.test(h.includes(':') ? h : `${h}:443`), `${rel} 不得命中 ${h}`);
+  }
+  const overlay = readSource('deploy/hk-proxy/selective-decrypt.overlay.example');
+  assert.ok(overlay.includes(String.raw`^(?:[a-z0-9]+(?:-[a-z0-9]+)*\.(?:bsc|robinhood-mainnet)\.quiknode\.pro)(:\d+)?$`),
+    'overlay 缺带边界/端口的 Axiom EVM RPC 提供方 regex');
+});
