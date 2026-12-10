@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.46"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.47"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7410,7 +7410,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.09-keccak-pad-v10.46")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.10-axiom-evm-rpc-ws-v10.47")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11806,7 +11806,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-keccak-pad-v10.46")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.10-axiom-evm-rpc-ws-v10.47")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12318,7 +12318,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.09-keccak-pad-v10.46")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.10-axiom-evm-rpc-ws-v10.47")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -14536,6 +14536,198 @@ class TestKeccakPadV1046(unittest.TestCase):
         # Also verify direct _evm_recover_sender with the recomputed 271-byte sighash
         _, y, r, s = facts["_recover"]
         self.assertEqual(A._evm_recover_sender(A._keccak256(unsigned_bytes), y, r, s), self.ETHERS_SENDER)
+
+
+class TestAxiomEvmRpcWsReceiptV1047(unittest.TestCase):
+    """v10.47: inbound WSS eth_subscription receipt push on Axiom's EVM RPC provider host
+    (<label>.bsc.quiknode.pro / <label>.robinhood-mainnet.quiknode.pro) → channelArrivals['rpc-receipt']
+    with api='eth_subscription', sharing first-arrival-frozen adoption with HTTP eth_getTransactionReceipt."""
+
+    BSC_HOST = TestAxiomEvmRpcReceiptV1043.BSC_HOST
+    RH_HOST = TestAxiomEvmRpcReceiptV1043.RH_HOST
+    TOKEN_PATH = TestAxiomEvmRpcReceiptV1043.TOKEN_PATH
+    COOKIE = TestAxiomEvm.COOKIE
+    setUp = TestAxiomEvm.setUp
+    open = TestAxiomEvm.open
+    post = TestAxiomEvm.post
+    legs = TestAxiomEvm.legs
+    rows = TestAxiomEvm.rows
+    swap = TestAxiomEvmPushV1038.swap
+    frame_obj = TestAxiomEvmPushV1038.frame_obj
+    frame = TestAxiomEvmPushV1038.frame
+    USER = TestAxiomEvmPushV1038.USER
+    PAIR = TestAxiomEvmPushV1038.PAIR
+    TOKEN = TestAxiomEvmPushV1038.TOKEN
+    call = staticmethod(TestAxiomEvmRpcReceiptV1043.call)
+    receipt = staticmethod(TestAxiomEvmRpcReceiptV1043.receipt)
+    poll = TestAxiomEvmRpcReceiptV1043.poll
+    reply = TestAxiomEvmRpcReceiptV1043.reply
+    rdiag = TestAxiomEvmRpcReceiptV1043.rdiag
+    arrivals = TestAxiomEvmRpcReceiptV1043.arrivals
+
+    @staticmethod
+    def ws_sub(result, sub="0xsub1a2b3c4d"):
+        return {"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": sub, "result": result}}
+
+    def ws_push(self, payload, host=None, origin="https://axiom.trade", is_text=True, from_client=False):
+        if not isinstance(payload, (str, bytes)):
+            payload = json.dumps(payload, separators=(",", ":"))
+        msg = FakeWSMsg(payload, from_client=from_client)
+        msg.is_text = is_text
+        headers = {"cookie": self.COOKIE}
+        if origin is not None:
+            headers["origin"] = origin
+        f = FakeFlow(host or self.BSC_HOST, self.TOKEN_PATH, "GET", headers=headers)
+        f.websocket = types.SimpleNamespace(messages=[msg])
+        A.addons[0].websocket_message(f)
+        return f
+
+    def test_ws_parser_shapes_and_rejects(self):
+        h = "0x" + "AB" * 32
+        g = "0x" + "CD" * 32
+        hdr = FakeHeaders({"origin": "https://axiom.trade"})
+        enc = lambda o: json.dumps(o).encode()
+        out = A._axiom_evm_rpc_ws_outcomes
+        # Geth transactionReceipts list shape [receipt] and multi-receipt list
+        self.assertEqual(out(56, hdr, enc(self.ws_sub([self.receipt(h)]))), ([(56, h.lower())], []))
+        self.assertEqual(out(4663, hdr, enc(self.ws_sub([self.receipt(h), self.receipt(g)]))),
+                         ([(4663, h.lower()), (4663, g.lower())], []))
+        # single receipt dict shape
+        self.assertEqual(out(56, hdr, enc(self.ws_sub(self.receipt(h)))), ([(56, h.lower())], []))
+        # non-receipt frames and non-eth_subscription frames ignored cleanly (zero labels)
+        for payload, is_text in [
+            (enc({"jsonrpc": "2.0", "id": 1, "result": "0xsub1"}), True),  # eth_subscribe ack
+            (b"pong", True),
+            (enc(self.ws_sub({"number": "0x2dc6c0b", "hash": "0x" + "11" * 32, "parentHash": "0x" + "22" * 32})), True),  # newHeads
+            (enc(self.ws_sub("0x" + "ab" * 32)), True),  # newPendingTransactions string
+            (enc(self.ws_sub([])), True),  # empty batch
+            (enc(self.ws_sub([self.receipt(h)])), False),  # binary frame
+        ]:
+            self.assertEqual(out(56, hdr, payload, is_text=is_text), ([], []))
+        # strict rejects (all labels must be in AXIOM_EVM_RPC_WS_REJECTS)
+        rejects = [
+            ("origin", FakeHeaders({}), enc(self.ws_sub([self.receipt(h)]))),
+            ("origin", FakeHeaders({"origin": "https://evil.example"}), enc(self.ws_sub([self.receipt(h)]))),
+            ("size", hdr, enc(self.ws_sub([self.receipt(h, logs=["x" * 300000])]))),
+            ("body-shape", hdr, b"{eth_subscription"),
+            ("body-shape", hdr, enc({"jsonrpc": "1.0", "method": "eth_subscription", "params": {"subscription": "0x1", "result": [self.receipt(h)]}})),
+            ("body-shape", hdr, enc({"jsonrpc": "2.0", "method": "other_eth_subscription", "params": {"subscription": "0x1", "result": [self.receipt(h)]}})),
+            ("body-shape", hdr, enc({"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": "", "result": [self.receipt(h)]}})),
+            ("body-shape", hdr, enc({"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": "0x1"}})),
+            ("result-shape", hdr, enc(self.ws_sub([self.receipt(h)] * 65))),
+            ("result-shape", hdr, enc(self.ws_sub(["not-a-dict"]))),
+            ("result-shape", hdr, enc(self.ws_sub([self.receipt(h, blockNumber="pending")]))),
+            ("result-shape", hdr, enc(self.ws_sub([self.receipt(h, blockNumber=12345)]))),
+            ("hash-shape", hdr, enc(self.ws_sub([self.receipt("0x1234")]))),
+            ("hash-shape", hdr, enc(self.ws_sub([self.receipt(None)]))),
+            ("failed", hdr, enc(self.ws_sub([self.receipt(h, "0x0")]))),
+            ("status-shape", hdr, enc(self.ws_sub([self.receipt(h, "0x01")]))),
+            ("status-shape", hdr, enc(self.ws_sub([self.receipt(h, status=None)]))),
+            ("status-shape", hdr, enc(self.ws_sub({"transactionHash": h, "blockNumber": "0x1", "topics": []}))),
+        ]
+        for label, headers, body in rejects:
+            with self.subTest(label=label):
+                self.assertIn(label, A.AXIOM_EVM_RPC_WS_REJECTS)
+                self.assertEqual(out(56, headers, body), ([], [label]))
+
+    def test_ws_beats_http_and_freezes_eth_subscription(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, h, _ = self.swap(56, 4)
+        t0 = leg["tOrderOutMs"]
+        self.clock += 520.5
+        t_ws = self.clock
+        self.ws_push(self.ws_sub([self.receipt(h)]))
+        self.assertEqual(self.arrivals(leg), {"rpc-receipt": {"tMs": t_ws, "api": "eth_subscription"}})
+        self.assertIsNone(leg["tSuccessPushMs"], "WS rpc-receipt is an arrival, never platform success")
+        # HTTP poll arrives 15 ms later: frozen on WS arrival, counted as repeat
+        self.clock += 15
+        self.poll(self.call(h, 42), self.reply(42, self.receipt(h)))
+        self.assertEqual(self.arrivals(leg), {"rpc-receipt": {"tMs": t_ws, "api": "eth_subscription"}})
+        # user-tx arrives 40 ms after WS: still platform success / hkL1aMs
+        self.clock += 25
+        self.frame(self.frame_obj(h))
+        self.assertEqual(leg["tSuccessPushMs"], self.clock)
+        self.assertEqual((self.rdiag("adopted"), self.rdiag("repeat"),
+                          A.STORE.run_diag[self.run]["axiomEvmRpc.rpc-receipt.adopted"]), (1, 1, 1))
+        A.STORE.mark_close(self.run)
+        row = self.rows()[0]
+        self.assertEqual(row["channelArrivals"], [{"channel": "rpc-receipt", "api": "eth_subscription",
+                                                   "ms": round(t_ws - t0, 1)}])
+        self.assertEqual((row["hkL1aMs"], row["evidence"]["success"]["channel"]),
+                         (round(t_ws + 40 - t0, 1), "axiom-user-tx-ws"))
+
+    def test_http_beats_ws_and_freezes_http_api(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, h, _ = self.swap(56, 4)
+        self.clock += 410
+        t_http = self.clock
+        self.poll(self.call(h, 11), self.reply(11, self.receipt(h)))
+        self.clock += 12
+        self.ws_push(self.ws_sub([self.receipt(h)]))
+        self.assertEqual(self.arrivals(leg), {"rpc-receipt": {"tMs": t_http, "api": "eth_getTransactionReceipt"}})
+        self.assertEqual((self.rdiag("adopted"), self.rdiag("repeat")), (1, 1))
+
+    def test_single_dict_and_robinhood_host_isolation(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1},
+                   {"platform": "axiom", "chain": "robinhood", "rounds": 1}])
+        leg_b, h_b, _ = self.swap(56, 4)
+        leg_r, h_r, _ = self.swap(4663, 2)
+        self.clock += 180
+        # cross-chain host mismatch never binds
+        self.ws_push(self.ws_sub(self.receipt(h_b)), host=self.RH_HOST)
+        self.ws_push(self.ws_sub(self.receipt(h_r)), host=self.BSC_HOST)
+        self.assertEqual((self.arrivals(leg_b), self.arrivals(leg_r), self.rdiag("no-leg")), ({}, {}, 2))
+        # matching single-dict receipt binds RH leg cleanly
+        self.ws_push(self.ws_sub(self.receipt(h_r)), host=self.RH_HOST)
+        self.assertEqual(self.arrivals(leg_r), {"rpc-receipt": {"tMs": self.clock, "api": "eth_subscription"}})
+        self.assertEqual(self.arrivals(leg_b), {})
+
+    def test_ws_gates_window_origin_host_newheads_approve_before_send_size(self):
+        # outside open capture window: completely ignored, zero counters
+        self.ws_push(self.ws_sub([self.receipt("0x" + "ab" * 32)]))
+        self.assertEqual(A.STORE.diag.get("axiomEvmRpc.rpc-receipt.adopted", 0), 0)
+        self.assertEqual(A.STORE.diag.get("axiomEvmRpc.rpc-receipt.no-leg", 0), 0)
+
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        raw_a, h_a = _evm_type2_tx(56, 3, _APPROVE_DATA)
+        self.post("axiom-bnb-api", [raw_a])
+        appr = next(x for x in self.legs() if x["txHash"] == h_a)
+        leg, h, _ = self.swap(56, 4)
+        self.clock += 200
+        # newHeads + outbound client frame + wrong host → zero diag counters
+        self.ws_push(self.ws_sub({"number": "0x2dc6c0b", "hash": "0x" + "11" * 32}))
+        self.ws_push(self.ws_sub([self.receipt(h)]), from_client=True)
+        self.ws_push(self.ws_sub([self.receipt(h)]), host="other.eth.quiknode.pro")
+        self.assertEqual([k for k in A.STORE.diag if k.startswith("axiomEvmRpc.")], [])
+        # rejects counted under ws.<label>
+        self.ws_push(self.ws_sub([self.receipt(h, "0x0")]))
+        self.ws_push(self.ws_sub([self.receipt(h)]), origin="https://evil.example")
+        self.ws_push(self.ws_sub([self.receipt(h)]), origin=None)
+        self.ws_push(self.ws_sub([self.receipt(h, logs=["x" * 300000])]))
+        # approve leg rejected (ineligible)
+        self.ws_push(self.ws_sub([self.receipt(h_a)]))
+        # before-send rejected
+        leg["tOrderOutMs"] = self.clock + 5
+        self.ws_push(self.ws_sub([self.receipt(h)]))
+        leg["tOrderOutMs"] = self.clock - 200
+        self.assertEqual((self.arrivals(appr), self.arrivals(leg)), ({}, {}))
+        self.assertEqual([self.rdiag(k) for k in ("ws.failed", "ws.origin", "ws.size", "ineligible", "before-send", "adopted")],
+                         [1, 2, 1, 1, 1, 0])
+
+    def test_ws_nothing_sensitive_is_kept(self):
+        self.open([{"platform": "axiom", "chain": "bsc", "rounds": 1}])
+        leg, h, _ = self.swap(56, 4)
+        self.clock += 250
+        self.ws_push(self.ws_sub([self.receipt(h)], sub="0xsub-synthetic-secret-99"))
+        self.assertEqual(self.arrivals(leg), {"rpc-receipt": {"tMs": self.clock, "api": "eth_subscription"}})
+        A.STORE.mark_close(self.run)
+        dump = json.dumps([A.STORE.timeline(self.run, full=True), A.STORE.diag, dict(A.STORE.run_diag),
+                           A.STORE.events.get(self.run, [])], default=str)
+        for value in (self.BSC_HOST, "quiknode", self.TOKEN_PATH.strip("/"), self.COOKIE, "0xsub-synthetic-secret-99",
+                      "4b" * 32, "effectiveGasPrice"):
+            self.assertNotIn(value, dump)
+        self.assertIn("rpc-receipt", dump)
+        self.assertIn("eth_subscription", dump)
 
 
 class TestAxiomSolanaEvidenceKeys(unittest.TestCase):

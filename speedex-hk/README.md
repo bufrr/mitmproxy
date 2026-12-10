@@ -668,6 +668,36 @@ Fixes a Keccak-256 `pad10*1` padding boundary bug in `_keccak256(data)` whenever
 
 EU consumer: no change (`axiomAddonSupported` accepts `-v10.33` and later).
 
+## 2026.12.10-axiom-evm-rpc-ws-v10.47
+
+Records Axiom's inbound QuickNode WSS `eth_subscription` receipt push on the already-decrypted EVM RPC provider hosts
+(`<label>.bsc.quiknode.pro` → chainId 56, `<label>.robinhood-mainnet.quiknode.pro` → chainId 4663) as
+`channelArrivals` channel `rpc-receipt` (`api: "eth_subscription"`).
+
+- **Root cause**: On BSC (and Robinhood), Axiom races WSS `eth_subscription` (`transactionReceipts`, carrying the full
+  receipt with `transactionHash`, hex `blockNumber`, and `status: "0x1"`) against HTTP POST `eth_getTransactionReceipt`
+  on the same QuickNode host. When WSS wins (e.g. EU-MITM 1.3 ms RTT in `1796884187159-blihs`), Chrome immediately shows
+  the success banner and cancels HTTP polling, so v10.46 missed `rpc-receipt` and fell back to slower `axiom-user-tx-ws`.
+- **WS parsing (`_axiom_evm_rpc_ws_outcomes`)**: Inbound text WS frames during an open capture window on
+  `AXIOM_EVM_RPC_HOST_RE`, quick-prefiltered on `"eth_subscription"`. Requires exact `Origin: https://axiom.trade`,
+  size `2..262144` bytes, `jsonrpc: "2.0"`, `method: "eth_subscription"`, non-empty string `params.subscription`, and
+  `params.result` as either a single receipt dict or a list of `1..64` receipt dicts (Geth `transactionReceipts` shape).
+  Non-receipt frames (`newHeads` without `transactionHash`, `newPendingTransactions` string, empty list, `eth_subscribe`
+  acks, binary frames) are ignored cleanly without diag spam. Each receipt dict requires hex `blockNumber`,
+  `0x`+64-hex `transactionHash`, and `status == "0x1"` (`"0x0"` → `ws.failed`; other rejects counted under
+  `axiomEvmRpc.rpc-receipt.ws.<label>`). URL path (provider token), headers and frame bodies are never retained.
+- **Adoption**: Uses the same first-arrival-frozen `observe_axiom_evm_rpc_arrival` gate as HTTP `eth_getTransactionReceipt`
+  — whichever of WS or HTTP arrives first sets `rpc-receipt` (with its actual `api`), and the later arrival counts as
+  `repeat`.
+- **Unchanged**: units (`allow_hosts`, `allowHostsSha256`), `schemaVersion`, canonical platform success (`user-tx`),
+  every other platform.
+- **Tests**: `TestAxiomEvmRpcWsReceiptV1047` (list `[receipt]` & single-dict `{receipt}` shapes, WS beating HTTP, HTTP
+  beating WS, Robinhood `4663` host isolation, `status: "0x0"`, wrong/missing Origin, wrong host, outbound client frame,
+  outside capture window, `newHeads` ignored, approve leg rejected, before-send rejected, size limit, privacy redaction).
+
+EU consumer: `web/shared-push-timing.mjs` (`AXIOM_RPC_RECEIPT_APIS`) and `scripts/lib/detail-invariants.mjs` (D41)
+accept both `eth_getTransactionReceipt` and `eth_subscription` on `rpc-receipt`.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

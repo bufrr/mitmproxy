@@ -453,7 +453,18 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # nonce >= 256) and the sighash of any unsigned EIP-1559 payload of length 136*k + 135 in sender recovery. Fixed via
 # `while len(padded) % rate != 0: padded.append(0); padded[-1] |= 0x80`. Units, allow_hosts, axiomEvmReplacement,
 # collection, correlation and schemaVersion unchanged.
-ADDON_VERSION = "2026.12.09-keccak-pad-v10.46"
+# v10.47 (2026-12-10): Axiom EVM QuickNode WSS eth_subscription receipt push. On BSC / Robinhood, Axiom races
+# wss://<label>.(bsc|robinhood-mainnet).quiknode.pro eth_subscription transactionReceipts (single receipt dict or list
+# of 1..64 receipts) against HTTP POST eth_getTransactionReceipt on the same already-decrypted host. When WSS wins (e.g.
+# low-RTT EU-MITM), Chrome shows the banner and cancels HTTP polling, previously missing rpc-receipt. Inbound text WS
+# frames on AXIOM_EVM_RPC_HOST_RE carrying eth_subscription during an open capture window (Origin https://axiom.trade,
+# ≤ 256 KiB, jsonrpc 2.0, non-empty subscription, receipt with hex blockNumber, 0x+64-hex transactionHash, status 0x1)
+# now record channelArrivals {channel "rpc-receipt", api "eth_subscription"} via the same first-arrival-frozen
+# observe_axiom_evm_rpc_arrival gate as HTTP (whichever of WS or HTTP arrives first wins; later arrival is repeat).
+# Non-receipt frames (newHeads, newPendingTransactions, eth_subscribe acks) are ignored; rejects count under
+# axiomEvmRpc.rpc-receipt.ws.<label>. URL path (provider token), headers and bodies are never kept. Units,
+# allow_hosts, schemaVersion and other platforms unchanged.
+ADDON_VERSION = "2026.12.10-axiom-evm-rpc-ws-v10.47"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -1496,16 +1507,19 @@ AXIOM_EVM_RPC_HOST_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.(bsc|robinhood-ma
 AXIOM_EVM_RPC_HOST_CHAIN_IDS = {"bsc": 56, "robinhood-mainnet": 4663}
 AXIOM_EVM_RPC_RECEIPT_CHANNEL = "rpc-receipt"
 AXIOM_EVM_RPC_RECEIPT_METHOD = "eth_getTransactionReceipt"
+AXIOM_EVM_RPC_WS_METHOD = "eth_subscription"
 AXIOM_EVM_RPC_REQ_MAX = 16384
 AXIOM_EVM_RPC_RESP_MAX = 262144  # = stream_large_bodies: a bigger (streamed) reply has no body here
 AXIOM_EVM_RPC_BATCH_MAX = 16
-# Fixed diag labels (axiomEvmRpc.<channel>.<label>, counts only, no values): request rejects, response outcomes that
+AXIOM_EVM_RPC_WS_BATCH_MAX = 64
+# Fixed diag labels (axiomEvmRpc.<channel>.<label>, counts only, no values): request rejects, response/WS outcomes that
 # are not a success, and the Store verdicts of a successful receipt.
 AXIOM_EVM_RPC_REQ_REJECTS = ("origin", "size", "body-shape", "batch-size", "batch-id", "params")
 AXIOM_EVM_RPC_RESP_REJECTS = (
     "http-status", "size", "body-shape", "id", "error", "pending", "result-shape", "hash-mismatch", "failed",
     "status-shape",
 )
+AXIOM_EVM_RPC_WS_REJECTS = ("origin", "size", "body-shape", "result-shape", "hash-shape", "failed", "status-shape")
 AXIOM_EVM_RPC_VERDICTS = ("adopted", "repeat", "no-window", "no-leg", "ambiguous", "ineligible", "replaced",
                           "before-send")
 _AXIOM_EVM_RPC_META = "speedex_axiom_evm_rpc"
@@ -1637,12 +1651,15 @@ def _axiom_evm_send_txs(transport, headers, body):
     return ("ok", out, None)
 
 
-def _axiom_evm_rpc_route(host, method):
-    """v10.43: exact provider host form + POST → chainId (56 | 4663) or None. The path (provider token) is not read."""
-    if method != "POST":
-        return None
+def _axiom_evm_rpc_host_chain(host):
+    """v10.47: exact provider host form → chainId (56 | 4663) or None. The path (provider token) is not read."""
     m = AXIOM_EVM_RPC_HOST_RE.fullmatch(host or "")
     return AXIOM_EVM_RPC_HOST_CHAIN_IDS[m.group(1)] if m else None
+
+
+def _axiom_evm_rpc_route(host, method):
+    """v10.43: exact provider host form + POST → chainId (56 | 4663) or None. The path (provider token) is not read."""
+    return _axiom_evm_rpc_host_chain(host) if method == "POST" else None
 
 
 def _rpc_id_key(v):
@@ -1761,6 +1778,79 @@ def _axiom_evm_rpc_receipt_outcomes(items, code, body):
         status = res.get("status")
         if status == "0x1":
             keys.append(key)
+        else:
+            labels.append("failed" if status == "0x0" else "status-shape")
+    return keys, labels
+
+
+def _axiom_evm_rpc_ws_outcomes(chain_id, headers, payload, is_text=True):
+    """v10.47: in-memory parse of one inbound WSS eth_subscription frame on Axiom's EVM RPC host → (keys, labels).
+
+    Prefilters binary frames and frames without "eth_subscription" cleanly ([], []). Checks Origin == https://axiom.trade
+    and size in [2, AXIOM_EVM_RPC_RESP_MAX]. Accepts params.result as either a single receipt dict or a list of 1..64
+    receipt dicts (Geth transactionReceipts). Non-receipt eth_subscription payloads (newHeads without transactionHash,
+    newPendingTransactions string, empty list) are ignored cleanly ([], []). Each receipt dict with transactionHash must
+    have a hex blockNumber, 0x+64-hex transactionHash, and status "0x1" to yield (chain_id, hash.lower()); other outcomes
+    emit labels in AXIOM_EVM_RPC_WS_REJECTS. Nothing is kept."""
+    if not is_text:
+        return [], []
+    if isinstance(payload, str):
+        body = payload.encode("utf-8")
+    elif isinstance(payload, (bytes, bytearray)):
+        body = bytes(payload)
+    else:
+        return [], []
+    if AXIOM_EVM_RPC_WS_METHOD.encode() not in body:
+        return [], []
+    try:
+        origin = headers.get("origin")
+    except Exception:
+        origin = None
+    if origin != AXIOM_ORIGIN:
+        return [], ["origin"]
+    if not 2 <= len(body) <= AXIOM_EVM_RPC_RESP_MAX:
+        return [], ["size"]
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception:
+        return [], ["body-shape"]
+    if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or obj.get("method") != AXIOM_EVM_RPC_WS_METHOD:
+        return [], ["body-shape"]
+    params = obj.get("params")
+    if not isinstance(params, dict):
+        return [], ["body-shape"]
+    sub = params.get("subscription")
+    if not isinstance(sub, str) or not sub or "result" not in params:
+        return [], ["body-shape"]
+    res = params["result"]
+    if isinstance(res, dict):
+        entries = [res]
+    elif isinstance(res, list):
+        if not res:
+            return [], []
+        if len(res) > AXIOM_EVM_RPC_WS_BATCH_MAX:
+            return [], ["result-shape"]
+        entries = res
+    else:
+        return [], []
+    keys, labels = [], []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            labels.append("result-shape")
+            continue
+        if "transactionHash" not in entry:
+            continue
+        bn = entry.get("blockNumber")
+        if not isinstance(bn, str) or _HEX_QTY_RE.fullmatch(bn) is None:
+            labels.append("result-shape")
+            continue
+        th = entry.get("transactionHash")
+        if not isinstance(th, str) or _AXIOM_EVM_HASH_RE.fullmatch(th) is None:
+            labels.append("hash-shape")
+            continue
+        status = entry.get("status")
+        if status == "0x1":
+            keys.append((chain_id, th.lower()))
         else:
             labels.append("failed" if status == "0x0" else "status-shape")
     return keys, labels
@@ -8555,6 +8645,25 @@ class SpeedexHkTiming:
             STORE.observe_axiom_evm_rpc_arrival(meta["window"], meta["tReq"], key, AXIOM_EVM_RPC_RECEIPT_CHANNEL,
                                                 AXIOM_EVM_RPC_RECEIPT_METHOD, t_obs)
 
+    @staticmethod
+    def _handle_axiom_evm_rpc_ws(flow, window, chain_id, msg, t_obs):
+        """v10.47: inbound WSS eth_subscription receipt push on Axiom's EVM RPC provider host → rpc-receipt arrival.
+        URL path (provider token), headers and frame payload are never retained."""
+        try:
+            is_text = bool(getattr(msg, "is_text", True))
+        except Exception:
+            is_text = True
+        try:
+            headers = getattr(flow.request, "headers", {})
+        except Exception:
+            headers = {}
+        keys, labels = _axiom_evm_rpc_ws_outcomes(chain_id, headers, getattr(msg, "content", None), is_text=is_text)
+        for label in labels:
+            STORE.note_axiom_evm_rpc(window, t_obs, AXIOM_EVM_RPC_RECEIPT_CHANNEL, "ws." + label)
+        for key in keys:
+            STORE.observe_axiom_evm_rpc_arrival(window, t_obs, key, AXIOM_EVM_RPC_RECEIPT_CHANNEL,
+                                                AXIOM_EVM_RPC_WS_METHOD, t_obs)
+
     def response(self, flow):
         if flow.metadata.get(_RTT_PING_FLAG):
             return  # v10.42 回声应答：无采集
@@ -8930,6 +9039,13 @@ class SpeedexHkTiming:
             if sig:
                 STORE.note_channel_arrival("solana", sig, HELIUS_CHANNEL, "signatureNotification", t_obs,
                                            platform=AXIOM_PLATFORM)
+            return
+        rpc_ws_chain_id = _axiom_evm_rpc_host_chain(host)
+        if rpc_ws_chain_id:
+            if not msg.from_client:
+                window = STORE.capture_window(t_obs)
+                if window is not None:
+                    self._handle_axiom_evm_rpc_ws(flow, window, rpc_ws_chain_id, msg, t_obs)
             return
         platform = _classify_ws(host)
         if not platform:
