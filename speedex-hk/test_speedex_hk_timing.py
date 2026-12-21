@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.50"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.51"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7410,7 +7410,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.21-market-tap-channels-v10.50")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.21-market-tap-okx-logo-v10.51")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11967,7 +11967,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-channels-v10.50")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-okx-logo-v10.51")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12479,7 +12479,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-channels-v10.50")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-okx-logo-v10.51")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -15187,6 +15187,347 @@ class TestMarketTapSendTsV1048(unittest.TestCase):
         self.assertIn(k65, af)  # still within head[:20000] regex
         self.assertNotIn("sendTs", af[k65])
         self.assertEqual(A.MARKET_TAP.snapshot()["okxSendToProxy"]["n"], 64)
+
+
+class TestMarketTapOkxLogoV1051(unittest.TestCase):
+    """v10.51: OKX dex-market-new-token-logo-update WS sniffing + narrow JSON extraction in _MarketTap
+    (contractAddress + sendTimeMillis when logoBase64 is non-empty, no regex over raw logoBase64,
+    no logoBase64 retention, and strict okxSendToProxy vs okxLogoSendToProxy separation)."""
+
+    MINT_SOL = "So1anaLogoV51AA" + "A" * 25 + "pump"  # 44-char base58
+    FAKE_B58_A = "FakeBase58InB64" + "9" * 25 + "logo"  # 44-char base58 inside logoBase64
+    FAKE_B58_B = "FakeQuotedField" + "8" * 25 + "fake"  # 44-char base58 in sibling JSON field
+    FAKE_EVM = "0x" + "deadbeef" * 5
+    EVM_UPPER = "0x" + "AbCd" * 10
+    EVM_LOWER = EVM_UPPER.lower()
+
+    def setUp(self):
+        fresh()
+        A.MARKET_TAP.reset(True)
+        A._WS_SNIFF_STATS.clear()
+
+    def tearDown(self):
+        A.MARKET_TAP.reset(False)
+
+    def test_channel_sets_and_sniff_needles_contract(self):
+        self.assertEqual(A._MARKET_EVM_CHANNELS, frozenset(("trs_delta", "dex-market-memepump-new-token")))
+        self.assertEqual(A._MARKET_B58_CHANNELS, frozenset(("trenches_delta", "dex-market-memepump-new-token")))
+        self.assertIn(b"dex-market-new-token-logo-update", A._WS_SNIFF_NEEDLES)
+        self.assertEqual(A._OKX_LOGO_UPDATE_JSON_MAX, 524288)
+
+    def test_ws_sniff_delivers_large_compressed_and_uncompressed_logo_frames(self):
+        t_wall_s = 1797850000.250
+        t_wall_ms = int(t_wall_s * 1000)
+        # > 64 KiB up to 512 KiB logoBase64 payloads carrying embedded base58 substrings
+        big_logo_1 = "data:image/webp;base64,UklGR" + self.FAKE_B58_A + ("Q" * 120000)
+        big_logo_2 = "data:image/webp;base64,UklGR" + self.FAKE_B58_A + ("R" * 200000)
+
+        msg_deflate = json.dumps({
+            "arg": {"channel": "dex-market-new-token-logo-update"},
+            "data": [{
+                "chainId": "501",
+                "contractAddress": self.MINT_SOL,
+                "logoBase64": big_logo_1,
+                "sendTimeMillis": t_wall_ms - 95,
+            }],
+        }).encode()
+        self.assertGreater(len(msg_deflate), 65536)
+        self.assertLessEqual(len(msg_deflate), 524288)
+
+        comp = _deflate_msgs([msg_deflate])
+        wire_comp = _ws_server_frame(comp[0], rsv1=True)
+        wire_comp_copy = bytes(wire_comp)
+        f_comp = FakeFlow("wsdexpri.okx.com", "/ws/v5/ipublic", "GET")
+        sn_comp = A._WsSniff("wsdexpri.okx.com", "permessage-deflate")
+        f_comp.metadata[A._WS_SNIFF_KEY] = sn_comp
+        f_comp.messages = [types.SimpleNamespace(content=wire_comp, from_client=False)]
+        with patch.object(A.time, "time", return_value=t_wall_s):
+            A.SpeedexHkTiming().tcp_message(f_comp)
+        self.assertEqual(f_comp.messages[0].content, wire_comp_copy)
+        self.assertIsNone(sn_comp.dead)
+        self.assertEqual((sn_comp.msgs, sn_comp.hits), (1, 1))
+
+        # Uncompressed > 200 KiB RFC 6455 64-bit-length frame
+        msg_plain = json.dumps({
+            "arg": {"channel": "dex-market-new-token-logo-update"},
+            "data": [{
+                "chainId": "56",
+                "contractAddress": self.EVM_UPPER,
+                "logoBase64": big_logo_2,
+                "sendTimeMillis": str(t_wall_ms + 15),
+            }],
+        }).encode()
+        self.assertGreater(len(msg_plain), 200000)
+        self.assertLessEqual(len(msg_plain), 524288)
+        wire_plain = _ws_server_frame(msg_plain, rsv1=False)
+        wire_plain_copy = bytes(wire_plain)
+        f_plain = FakeFlow("wsdexpri.okx.com", "/ws/v5/ipublic", "GET")
+        sn_plain = A._WsSniff("wsdexpri.okx.com", "")
+        f_plain.metadata[A._WS_SNIFF_KEY] = sn_plain
+        f_plain.messages = [types.SimpleNamespace(content=wire_plain, from_client=False)]
+        with patch.object(A.time, "time", return_value=t_wall_s):
+            A.SpeedexHkTiming().tcp_message(f_plain)
+        self.assertEqual(f_plain.messages[0].content, wire_plain_copy)
+        self.assertIsNone(sn_plain.dead)
+        self.assertEqual((sn_plain.msgs, sn_plain.hits), (1, 1))
+
+        snap = A.MARKET_TAP.snapshot()
+        af = snap["addrFirst"]
+        sol_key = f"wsdexpri.okx.com|dex-market-new-token-logo-update|{self.MINT_SOL}"
+        evm_key = f"wsdexpri.okx.com|dex-market-new-token-logo-update|{self.EVM_LOWER}"
+        self.assertEqual(set(af), {sol_key, evm_key})
+        self.assertEqual(af[sol_key]["twMs"], t_wall_ms)
+        self.assertEqual(af[sol_key]["ch"], "dex-market-new-token-logo-update")
+        self.assertEqual(af[sol_key]["sendTs"], t_wall_ms - 95)
+        self.assertEqual(af[sol_key]["sendToProxyMs"], 95)
+        self.assertEqual(af[evm_key]["sendTs"], t_wall_ms + 15)
+        self.assertEqual(af[evm_key]["sendToProxyMs"], -15)  # negative cross-clock preserved
+
+    def test_note_extraction_rejects_acks_empty_logo_fake_substrings_and_never_persists_b64(self):
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797850001.500)
+        secret_b64 = f'data:image/webp;base64,UNIQUE_LOGO_MARKER_{self.FAKE_B58_A}_{self.FAKE_EVM}'
+
+        # 1. Subscribe ack (even if synthetic data is present) must be ignored for addrFirst
+        ack = json.dumps({
+            "event": "subscribe",
+            "arg": {"channel": "dex-market-new-token-logo-update"},
+            "connId": "c1",
+            "data": [{
+                "chainId": "501",
+                "contractAddress": self.MINT_SOL,
+                "logoBase64": secret_b64,
+                "sendTimeMillis": t_wall_ms - 10,
+            }],
+        })
+        A.MARKET_TAP.note("wsdexpri.okx.com", ack, 10.0, t_wall_ms, t_wall_iso)
+        self.assertEqual(A.MARKET_TAP.snapshot()["addrFirst"], {})
+
+        # 2. Empty / missing / non-string logoBase64 entries must be ignored, without extracting sibling fields
+        bad_entries_frame = json.dumps({
+            "arg": {"channel": "dex-market-new-token-logo-update"},
+            "data": [
+                None,
+                "not-a-dict",
+                {"contractAddress": self.MINT_SOL, "sendTimeMillis": t_wall_ms - 20},
+                {"contractAddress": self.MINT_SOL, "logoBase64": "", "sendTimeMillis": t_wall_ms - 20},
+                {"contractAddress": self.MINT_SOL, "logoBase64": None, "sendTimeMillis": t_wall_ms - 20},
+                {"contractAddress": self.MINT_SOL, "logoBase64": 123, "sendTimeMillis": t_wall_ms - 20},
+                {"contractAddress": self.MINT_SOL, "logoBase64": True, "sendTimeMillis": t_wall_ms - 20},
+                {"contractAddress": "not-an-address", "logoBase64": secret_b64, "sendTimeMillis": t_wall_ms - 20},
+                {"ca": self.EVM_UPPER, "other": self.FAKE_B58_B, "evm": self.FAKE_EVM, "logoBase64": secret_b64},
+            ],
+        })
+        A.MARKET_TAP.note("wsdexpri.okx.com", bad_entries_frame, 11.0, t_wall_ms, t_wall_iso)
+        self.assertEqual(A.MARKET_TAP.snapshot()["addrFirst"], {})
+
+        # 3. Valid push: Solana + EVM + entry without sendTimeMillis + duplicate contractAddress in same frame
+        mint_no_ts = "NoSendTsLogoV51" + "C" * 25 + "pump"
+        valid_frame = json.dumps({
+            "arg": {"channel": "dex-market-new-token-logo-update"},
+            "data": [
+                {
+                    "chainId": "501",
+                    "contractAddress": self.MINT_SOL,
+                    "logoBase64": secret_b64,
+                    "extraB58": self.FAKE_B58_B,
+                    "extraEvm": self.FAKE_EVM,
+                    "sendTimeMillis": t_wall_ms - 140,
+                },
+                {
+                    "chainId": "501",
+                    "contractAddress": self.MINT_SOL,
+                    "logoBase64": secret_b64,
+                    "sendTimeMillis": t_wall_ms - 999,  # duplicate in same frame: first wins
+                },
+                {
+                    "chainId": "4663",
+                    "contractAddress": self.EVM_UPPER,
+                    "logoBase64": secret_b64,
+                    "sendTimeMillis": f" {t_wall_ms - 55} ",
+                },
+                {
+                    "chainId": "501",
+                    "contractAddress": mint_no_ts,
+                    "logoBase64": secret_b64,
+                    "sendTimestamp": t_wall_ms - 33,  # wrong field name for logo-update: no fallback
+                },
+            ],
+        })
+        A.MARKET_TAP.note("wsdexpri.okx.com", valid_frame, 25.5, t_wall_ms, t_wall_iso)
+        # Later frame for same address must not overwrite first observation
+        A.MARKET_TAP.note(
+            "wsdexpri.okx.com",
+            json.dumps({
+                "arg": {"channel": "dex-market-new-token-logo-update"},
+                "data": [{"contractAddress": self.MINT_SOL, "logoBase64": secret_b64, "sendTimeMillis": t_wall_ms}],
+            }),
+            99.0, t_wall_ms + 500, A._wall_iso_from_ms(t_wall_ms + 500),
+        )
+
+        snap = A.MARKET_TAP.snapshot()
+        af = snap["addrFirst"]
+        sol_key = f"wsdexpri.okx.com|dex-market-new-token-logo-update|{self.MINT_SOL}"
+        evm_key = f"wsdexpri.okx.com|dex-market-new-token-logo-update|{self.EVM_LOWER}"
+        nots_key = f"wsdexpri.okx.com|dex-market-new-token-logo-update|{mint_no_ts}"
+        self.assertEqual(set(af), {sol_key, evm_key, nots_key})
+        self.assertEqual(af[sol_key], {
+            "t": 25.5,
+            "tw": t_wall_iso,
+            "twMs": t_wall_ms,
+            "ch": "dex-market-new-token-logo-update",
+            "sendTs": t_wall_ms - 140,
+            "sendToProxyMs": 140,
+        })
+        self.assertEqual(af[evm_key]["sendTs"], t_wall_ms - 55)
+        self.assertEqual(af[evm_key]["sendToProxyMs"], 55)
+        self.assertNotIn("sendTs", af[nots_key])
+        self.assertNotIn("sendToProxyMs", af[nots_key])
+
+        # Fake base58 / EVM substrings in logoBase64 or sibling fields never extracted
+        for forbidden in (self.FAKE_B58_A, self.FAKE_B58_B, self.FAKE_EVM, "UNIQUE_LOGO_MARKER", "data:image/webp"):
+            self.assertNotIn(forbidden, json.dumps(snap))
+        code, http_full = _http_json("GET", "http://127.0.0.1:8072/market-tap")
+        self.assertEqual(code, 200)
+        self.assertNotIn("UNIQUE_LOGO_MARKER", json.dumps(http_full))
+        self.assertNotIn("data:image/webp", json.dumps(http_full))
+
+    def test_host_guard_oversized_512k_cap_and_malformed_json_do_not_leak_regex_addrs(self):
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797850002.000)
+        # Non-OKX hosts must not run json.loads
+        with patch.object(A.json, "loads", side_effect=AssertionError("json.loads must not run on non-OKX hosts")):
+            A.MARKET_TAP.note(
+                "ws.gmgn.ai",
+                json.dumps({
+                    "arg": {"channel": "dex-market-new-token-logo-update"},
+                    "data": [{"contractAddress": self.MINT_SOL, "logoBase64": "x", "sendTimeMillis": t_wall_ms - 10}],
+                }),
+                10.0, t_wall_ms, t_wall_iso,
+            )
+            A.MARKET_TAP.note(
+                "evilwsdexpri.okx.com",
+                json.dumps({
+                    "arg": {"channel": "dex-market-new-token-logo-update"},
+                    "data": [{"contractAddress": self.MINT_SOL, "logoBase64": "x", "sendTimeMillis": t_wall_ms - 10}],
+                }),
+                11.0, t_wall_ms, t_wall_iso,
+            )
+        self.assertEqual(A.MARKET_TAP.snapshot()["addrFirst"], {})
+
+        # > 524288 bytes: must skip json.loads AND must not fallback to regex extraction
+        oversized = json.dumps({
+            "arg": {"channel": "dex-market-new-token-logo-update"},
+            "data": [{
+                "contractAddress": self.MINT_SOL,
+                "evm": self.EVM_UPPER,
+                "logoBase64": "data:image/webp;base64," + self.FAKE_B58_A + ("Z" * 530000),
+                "sendTimeMillis": t_wall_ms - 25,
+            }],
+        })
+        self.assertGreater(len(oversized), 524288)
+        with patch.object(A.json, "loads", side_effect=AssertionError("json.loads must not run for >524288 frame")):
+            A.MARKET_TAP.note("wsdexpri.okx.com", oversized, 12.0, t_wall_ms, t_wall_iso)
+        self.assertEqual(A.MARKET_TAP.snapshot()["addrFirst"], {})
+
+        # Malformed JSON <= 524288: must not raise and must not leak regex addrs
+        malformed = '{"arg":{"channel":"dex-market-new-token-logo-update"},"data":[{"contractAddress":"' + self.MINT_SOL + '","evm":"' + self.EVM_UPPER + '","logoBase64":"' + self.FAKE_B58_A
+        A.MARKET_TAP.note("wsdexpri.okx.com", malformed, 13.0, t_wall_ms, t_wall_iso)
+        self.assertEqual(A.MARKET_TAP.snapshot()["addrFirst"], {})
+
+        # Dot-subdomain of wsdexpri.okx.com is accepted
+        A.MARKET_TAP.note(
+            "edge.wsdexpri.okx.com",
+            json.dumps({
+                "arg": {"channel": "dex-market-new-token-logo-update"},
+                "data": [{"contractAddress": self.MINT_SOL, "logoBase64": "data:image/webp;base64,AA==", "sendTimeMillis": t_wall_ms - 42}],
+            }),
+            14.0, t_wall_ms, t_wall_iso,
+        )
+        af = A.MARKET_TAP.snapshot()["addrFirst"]
+        self.assertEqual(af[f"edge.wsdexpri.okx.com|dex-market-new-token-logo-update|{self.MINT_SOL}"]["sendToProxyMs"], 42)
+
+    def test_snapshot_strictly_separates_okx_new_token_and_logo_summaries(self):
+        # Empty tap has both summaries with n=0; light=1 omits both
+        snap0 = A.MARKET_TAP.snapshot()
+        self.assertEqual(snap0["okxSendToProxy"], {"n": 0, "method": "nearest-rank"})
+        self.assertEqual(snap0["okxLogoSendToProxy"], {"n": 0, "method": "nearest-rank"})
+        snap0_no_addrs = A.MARKET_TAP.snapshot(include_summary=True, include_addrs=False)
+        self.assertEqual(snap0_no_addrs["okxSendToProxy"], {"n": 0, "method": "nearest-rank"})
+        self.assertEqual(snap0_no_addrs["okxLogoSendToProxy"], {"n": 0, "method": "nearest-rank"})
+
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797850003.000)
+        new_deltas = [10, 20, 30, 40]
+        logo_deltas = [500, 700, 900, 1100]
+
+        # Same contract addresses appear on BOTH channels to verify channel-scoped addrFirst & unmixed summaries
+        addrs = [f"0x{i:040x}" for i in range(1, 5)]
+        A.MARKET_TAP.note(
+            "wsdexpri.okx.com",
+            json.dumps({
+                "arg": {"channel": "dex-market-memepump-new-token"},
+                "data": [{"ca": a, "sendTimestamp": t_wall_ms - d} for a, d in zip(addrs, new_deltas)],
+            }),
+            30.0, t_wall_ms, t_wall_iso,
+        )
+        A.MARKET_TAP.note(
+            "wsdexpri.okx.com",
+            json.dumps({
+                "arg": {"channel": "dex-market-new-token-logo-update"},
+                "data": [
+                    {"contractAddress": a, "logoBase64": "data:image/webp;base64,b2t4", "sendTimeMillis": t_wall_ms - d}
+                    for a, d in zip(addrs, logo_deltas)
+                ],
+            }),
+            50.0, t_wall_ms + 20, A._wall_iso_from_ms(t_wall_ms + 20),
+        )
+        # note: for logo_deltas above, arrival twMs is t_wall_ms + 20, so sendToProxyMs = (t_wall_ms + 20) - (t_wall_ms - d) = d + 20
+        exp_new = {
+            "n": 4,
+            "method": "nearest-rank",
+            "min": 10,
+            "p25": 10,
+            "p50": 20,
+            "p75": 30,
+            "p90": 40,
+            "max": 40,
+        }
+        exp_logo = {
+            "n": 4,
+            "method": "nearest-rank",
+            "min": 520,
+            "p25": 520,
+            "p50": 720,
+            "p75": 920,
+            "p90": 1120,
+            "max": 1120,
+        }
+
+        # Mode 1: include_addrs=True, include_summary=True
+        s_full = A.MARKET_TAP.snapshot(include_summary=True, include_addrs=True)
+        self.assertEqual(len(s_full["addrFirst"]), 8)
+        self.assertEqual(s_full["okxSendToProxy"], exp_new)
+        self.assertEqual(s_full["okxLogoSendToProxy"], exp_logo)
+
+        # Mode 2: include_addrs=False, include_summary=True
+        s_no_addrs = A.MARKET_TAP.snapshot(include_summary=True, include_addrs=False)
+        self.assertNotIn("addrFirst", s_no_addrs)
+        self.assertEqual(s_no_addrs["addrCount"], 8)
+        self.assertEqual(s_no_addrs["okxSendToProxy"], exp_new)
+        self.assertEqual(s_no_addrs["okxLogoSendToProxy"], exp_logo)
+
+        # Mode 3: include_summary=False (and HTTP light=1)
+        s_no_sum = A.MARKET_TAP.snapshot(include_summary=False, include_addrs=False)
+        self.assertNotIn("okxSendToProxy", s_no_sum)
+        self.assertNotIn("okxLogoSendToProxy", s_no_sum)
+
+        code_f, http_f = _http_json("GET", "http://127.0.0.1:8072/market-tap")
+        self.assertEqual(code_f, 200)
+        self.assertEqual(http_f["marketTap"]["okxSendToProxy"], exp_new)
+        self.assertEqual(http_f["marketTap"]["okxLogoSendToProxy"], exp_logo)
+
+        code_l, http_l = _http_json("GET", "http://127.0.0.1:8072/market-tap?light=1")
+        self.assertEqual(code_l, 200)
+        self.assertNotIn("okxSendToProxy", http_l["marketTap"])
+        self.assertNotIn("okxLogoSendToProxy", http_l["marketTap"])
 
 
 if __name__ == "__main__":

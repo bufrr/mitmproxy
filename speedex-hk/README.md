@@ -751,10 +751,10 @@ family, removing legacy/superseded extraction on non-discovery channels and mism
 
 - **`_MARKET_EVM_CHANNELS = frozenset(("trs_delta", "dex-market-memepump-new-token"))`**: EVM `0x[0-9a-fA-F]{40}`
   extraction runs only on GMGN `trs_delta` (`bscv2_nc_*` / `rb_nc_*` on `ws.gmgn.ai` `/trs_ws`) and OKX
-  `dex-market-memepump-new-token` (`wsdexpri.okx.com` `/ws/v5/ipublic`). Superseded EVM extraction on `trenches_delta`
-  and non-discovery channels (`public_broadcast`, `dex-market-new-token-logo-update`,
+  `dex-market-memepump-new-token` (`wsdexpri.okx.com` `/ws/v5/ipublic`). Superseded raw-regex EVM extraction on
+  `trenches_delta` and non-discovery channels (`public_broadcast`, `dex-market-new-token-logo-update`,
   `dex-market-memepump-update-metrics`, etc.) is deleted so non-discovery frames cannot pollute the bounded `addrFirst`
-  FIFO.
+  FIFO (narrow JSON extraction for `dex-market-new-token-logo-update` added in `v10.51` below).
 - **`_MARKET_B58_CHANNELS = frozenset(("trenches_delta", "dex-market-memepump-new-token"))`**: quoted 32..44-char
   Solana base58 extraction runs only on GMGN `trenches_delta` (`sol_nc_*`) and OKX `dex-market-memepump-new-token`
   (`trs_delta` is EVM-only and no longer extracts base58).
@@ -763,6 +763,28 @@ family, removing legacy/superseded extraction on non-discovery channels and mism
   `sendToProxyMs`, `okxSendToProxy`), `_WS_SNIFF_NEEDLES`, `allow_hosts`, trade hooks, and `schemaVersion` are
   unchanged.
 - **Tests**: `TestMarketTap` and `TestMarketTapSendTsV1048`.
+
+## 2026.12.21-market-tap-okx-logo-v10.51
+
+Stamps OKX `dex-market-new-token-logo-update` WebSocket frames at the proxy entry (`_WsSniff` + `_MarketTap`) with
+strict channel separation and zero `logoBase64` retention:
+
+- **Relay sniff (`_WS_SNIFF_NEEDLES`)**: adds `b"dex-market-new-token-logo-update"` alongside `b"trenches_delta"`,
+  `b"trs_delta"`, and `b"dex-market-memepump-new-token"` so passive `_WsSniff` on `wsdexpri.okx.com` `/ws/v5/ipublic`
+  delivers compressed and uncompressed logo-update frames to `MARKET_TAP.note` without modifying forwarded bytes.
+- **Narrow JSON extraction (never raw regex)**: `_MARKET_EVM_CHANNELS` and `_MARKET_B58_CHANNELS` stay unchanged —
+  `_MARKET_ADDR_RE.findall` and `_MARKET_B58_RE.findall` never run over `dex-market-new-token-logo-update` frames
+  (whose `logoBase64` carries arbitrary base58-matching character substrings). On `wsdexpri.okx.com` (exact or
+  dot-delimited subdomain) channel `dex-market-new-token-logo-update` with decoded length `≤ 524288` bytes (512 KiB),
+  `_MarketTap.note` parses JSON, requires `event is None` (ignoring `subscribe` acks) and a `data` list (first 64
+  items), requires a non-empty string `logoBase64` (never stored), validates `contractAddress` (`0x`+40 hex lowercased
+  or 32..44-char base58 case-preserved), parses `sendTimeMillis` (`sendTs` and signed `sendToProxyMs = twMs - sendTs`),
+  and records first-seen `addrFirst[f"{host}|dex-market-new-token-logo-update|{addr}"]`.
+- **Separated summaries (`okxSendToProxy` vs `okxLogoSendToProxy`)**: `_MarketTap.snapshot` scopes `okxSendToProxy`
+  strictly to `ch == "dex-market-memepump-new-token"` and adds `okxLogoSendToProxy` nearest-rank summary for
+  `ch == "dex-market-new-token-logo-update"` (both omitted when `include_summary=False` / `GET /market-tap?light=1`).
+- **Unchanged**: units (`allow_hosts`), `install.sh`, trade-order/success hooks, `schemaVersion`.
+- **Tests**: `TestMarketTapOkxLogoV1051`.
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 

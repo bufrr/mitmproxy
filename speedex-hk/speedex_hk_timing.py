@@ -481,7 +481,15 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # removing EVM extraction on Solana-only `trenches_delta` and non-discovery channels and base58
 # extraction on EVM-only `trs_delta` (`bscv2_nc_*` / `rb_nc_*`). Non-discovery frames still count
 # `frames`, `bytes`, and `channels`.
-ADDON_VERSION = "2026.12.21-market-tap-channels-v10.50"
+# v10.51 (2026-12-21): stamp OKX `dex-market-new-token-logo-update` WS frames at proxy entry (`_WsSniff` +
+# `_MarketTap`). `_WS_SNIFF_NEEDLES` adds `b"dex-market-new-token-logo-update"`; `_MARKET_EVM_CHANNELS` and
+# `_MARKET_B58_CHANNELS` stay unchanged (never regex-scanning raw logo frames, whose `logoBase64` contains base58
+# substrings). On `wsdexpri.okx.com` (exact or dot-subdomain) channel `dex-market-new-token-logo-update` (≤ 512 KiB,
+# `event is None`, first 64 `data` items), `_MarketTap.note` requires non-empty `logoBase64` (never stored), extracts
+# `contractAddress` + `sendTimeMillis` (`sendTs` / signed `sendToProxyMs`), and records channel-scoped `addrFirst`
+# entries. `_MarketTap.snapshot` scopes `okxSendToProxy` strictly to `dex-market-memepump-new-token` and adds separate
+# `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
+ADDON_VERSION = "2026.12.21-market-tap-okx-logo-v10.51"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -8036,11 +8044,12 @@ def _classify_ws(host):
     return None
 
 
-# ── market tap（行情观测支线，与订单锚管线完全分离；2026-09-22 v10.1-mkt-tap1 / v10.50 频道门控）──
-# 只观测行情 WS host 的 server→client 文本帧：channel、帧长，以及发现频道内的首见合约地址（有界 FIFO）：
+# ── market tap（行情观测支线，与订单锚管线完全分离；2026-09-22 v10.1-mkt-tap1 / v10.50 频道门控 / v10.51 OKX logo）──
+# 只观测行情 WS host 的 server→client 文本帧：channel、帧长，以及发现/缩略图频道内的首见合约地址（有界 FIFO）：
 #   - EVM `0x`（40 hex）：仅 `_MARKET_EVM_CHANNELS`（GMGN `trs_delta` `bscv2_nc_*`/`rb_nc_*`、OKX `dex-market-memepump-new-token`）
 #   - Solana base58（引号定界 32..44 位，排除 base64 logo 子串与 87-88 位签名）：仅 `_MARKET_B58_CHANNELS`（GMGN `trenches_delta` `sol_nc_*`、OKX `dex-market-memepump-new-token`）
-# 非发现频道只计 `frames`/`bytes`/`channels`，不写 `addrFirst`。不存完整 payload/query/auth header；
+#   - OKX `dex-market-new-token-logo-update`（≤ 512 KiB，绝不跑正则）：仅解析 JSON `data[:64]` 中 `logoBase64` 非空条目的 `contractAddress` + `sendTimeMillis`（`logoBase64` 从不保留）
+# 其余频道只计 `frames`/`bytes`/`channels`，不写 `addrFirst`。不存完整 payload/query/auth header；
 # t 为 websocket_message 入口 mono（observer time，同进程同钟，跨 host 直接可比）。不依赖开窗（mark），由控制面显式开关，默认关闭。
 _MARKET_TAP_HOSTS = ("ws.gmgn.ai", "wsdexpri.okx.com")
 _MARKET_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
@@ -8051,8 +8060,10 @@ _MARKET_B58_EXACT_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
 _MARKET_EVM_CHANNELS = frozenset(("trs_delta", "dex-market-memepump-new-token"))
 _MARKET_B58_CHANNELS = frozenset(("trenches_delta", "dex-market-memepump-new-token"))
 _OKX_NEW_TOKEN_CH = "dex-market-memepump-new-token"
+_OKX_LOGO_UPDATE_CH = "dex-market-new-token-logo-update"
 _OKX_NEW_TOKEN_HOST = "wsdexpri.okx.com"
 _OKX_NEW_TOKEN_JSON_MAX = 65536
+_OKX_LOGO_UPDATE_JSON_MAX = 524288
 _OKX_NEW_TOKEN_MAX_ITEMS = 64
 _OKX_SEND_TS_MIN = 1_000_000_000_000
 
@@ -8178,6 +8189,32 @@ class _MarketTap:
                             send_ts = _parse_okx_send_ts(e.get("sendTimestamp"))
                             if send_ts is not None:
                                 okx_send_ts[norm_ca] = send_ts
+            elif (
+                ch == _OKX_LOGO_UPDATE_CH
+                and (host == _OKX_NEW_TOKEN_HOST or host.endswith("." + _OKX_NEW_TOKEN_HOST))
+                and isinstance(content, str)
+                and len(content) <= _OKX_LOGO_UPDATE_JSON_MAX
+            ):
+                okx_send_ts = {}
+                try:
+                    obj = json.loads(content)
+                except Exception:
+                    obj = None
+                if isinstance(obj, dict) and obj.get("event") is None and isinstance(obj.get("data"), list):
+                    for e in obj["data"][:_OKX_NEW_TOKEN_MAX_ITEMS]:
+                        if not isinstance(e, dict):
+                            continue
+                        logo_b64 = e.get("logoBase64")
+                        if not isinstance(logo_b64, str) or not logo_b64:
+                            continue
+                        norm_ca = _norm_market_ca(e.get("contractAddress"))
+                        if norm_ca is None:
+                            continue
+                        addrs.add(norm_ca)
+                        if norm_ca not in okx_send_ts:
+                            send_ts = _parse_okx_send_ts(e.get("sendTimeMillis"))
+                            if send_ts is not None:
+                                okx_send_ts[norm_ca] = send_ts
         with self.lock:
             self.frames += 1
             self.bytes += n
@@ -8222,18 +8259,40 @@ class _MarketTap:
                 addr_copy = dict(self.addr_first)
                 out["addrFirst"] = addr_copy
                 deltas = None
+                logo_deltas = None
             else:
                 out["addrCount"] = len(self.addr_first)
                 addr_copy = None
-                deltas = (
-                    [v["sendToProxyMs"] for v in self.addr_first.values() if "sendToProxyMs" in v]
-                    if include_summary
-                    else None
-                )
+                if include_summary:
+                    source_vals = self.addr_first.values()
+                    deltas = [
+                        v["sendToProxyMs"]
+                        for v in source_vals
+                        if "sendToProxyMs" in v and v.get("ch") == _OKX_NEW_TOKEN_CH
+                    ]
+                    logo_deltas = [
+                        v["sendToProxyMs"]
+                        for v in source_vals
+                        if "sendToProxyMs" in v and v.get("ch") == _OKX_LOGO_UPDATE_CH
+                    ]
+                else:
+                    deltas = None
+                    logo_deltas = None
         if include_summary:
             if deltas is None:
-                deltas = [v["sendToProxyMs"] for v in addr_copy.values() if "sendToProxyMs" in v]
+                source_vals = addr_copy.values()
+                deltas = [
+                    v["sendToProxyMs"]
+                    for v in source_vals
+                    if "sendToProxyMs" in v and v.get("ch") == _OKX_NEW_TOKEN_CH
+                ]
+                logo_deltas = [
+                    v["sendToProxyMs"]
+                    for v in source_vals
+                    if "sendToProxyMs" in v and v.get("ch") == _OKX_LOGO_UPDATE_CH
+                ]
             out["okxSendToProxy"] = _nearest_rank_summary(deltas)
+            out["okxLogoSendToProxy"] = _nearest_rank_summary(logo_deltas)
         return out
 
 
@@ -8306,8 +8365,8 @@ _WS_RAW_RELAY = (
 )
 _WS_RAW_RELAY_KEY = "speedex_ws_raw_relay"
 _WS_SNIFF_KEY = "speedex_ws_sniff"
-# 只有这些频道名出现的消息才进 tap（Trenches 新币 trenches_delta / trs_delta、Meme Pump 新币）；其余行情消息只解压不解析
-_WS_SNIFF_NEEDLES = (b"trenches_delta", b"trs_delta", b"dex-market-memepump-new-token")
+# 只有这些频道名出现的消息才进 tap（Trenches 新币 trenches_delta / trs_delta、Meme Pump 新币与缩略图 logo 更新）；其余行情消息只解压不解析
+_WS_SNIFF_NEEDLES = (b"trenches_delta", b"trs_delta", b"dex-market-memepump-new-token", b"dex-market-new-token-logo-update")
 _WS_SNIFF_MAX_BUF = 16 * 1024 * 1024
 # 101 升级后 mitmproxy 为 rawtcp 新建 TCPFlow（HTTPFlow.metadata 不随行）——response 按客户端连接 id
 # 登记嗅探器，tcp_start 领取挂到 TCPFlow.metadata；有界 FIFO 防未领取残留。
