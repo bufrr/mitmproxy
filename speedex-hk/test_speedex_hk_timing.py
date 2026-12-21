@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.47"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.50"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7410,7 +7410,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.10-axiom-evm-rpc-ws-v10.47")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.21-market-tap-channels-v10.50")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -9401,28 +9401,54 @@ class TestMarketTap(unittest.TestCase):
         A.MARKET_TAP.reset(False)
 
     def test_records_channel_and_first_seen_addr(self):
-        addr = "0x" + "ab" * 20
+        addr = "0x" + "Ab" * 20
+        mint = "So1anaMint" + "A" * 30 + "pump"
         A.MARKET_TAP.reset(True)
         t0 = A._mono_ms()
-        flow = FakeFlow("ws.gmgn.ai", "/v2/ws", "GET")
-        A._market_tap_note(flow, json.dumps({"channel": "public_broadcast", "data": [{"token": addr}]}), t0)
-        A._market_tap_note(flow, json.dumps({"channel": "public_broadcast", "data": [{"token": addr}]}), t0 + 5)
-        self.assertEqual(A.MARKET_TAP.snapshot()["frames"], 2)
-        self.assertEqual(len(A.MARKET_TAP.snapshot()["addrFirst"]), 1)  # 同地址只记首见
+        pub_flow = FakeFlow("ws.gmgn.ai", "/v2/ws", "GET")
+        trs_flow = FakeFlow("ws.gmgn.ai", "/trs_ws", "GET")
+        # 非发现频道只记 frames/channels，不入 addrFirst
+        A._market_tap_note(pub_flow, json.dumps({"channel": "public_broadcast", "data": [{"token": addr, "mint": mint}]}), t0)
+        self.assertEqual(A.MARKET_TAP.snapshot()["frames"], 1)
+        self.assertIn("ws.gmgn.ai|public_broadcast", A.MARKET_TAP.snapshot()["channels"])
+        self.assertEqual(A.MARKET_TAP.snapshot()["addrFirst"], {})
+        # trs_delta（bscv2_nc_* / rb_nc_*）：只提 EVM 0x（同地址只记首见），忽略 base58
+        A._market_tap_note(
+            trs_flow,
+            json.dumps({"channel": "trs_delta", "data": {"fid": "bscv2_nc_us", "t": [{"a": addr, "creator": mint}]}}),
+            t0 + 2,
+        )
+        A._market_tap_note(
+            trs_flow,
+            json.dumps({"channel": "trs_delta", "data": {"fid": "rb_nc_us", "t": [{"a": addr}]}}),
+            t0 + 5,
+        )
+        snap = A.MARKET_TAP.snapshot()
+        self.assertEqual(snap["frames"], 3)
+        self.assertEqual(set(snap["addrFirst"]), {f"ws.gmgn.ai|trs_delta|{addr.lower()}"})
+        self.assertEqual(snap["addrFirst"][f"ws.gmgn.ai|trs_delta|{addr.lower()}"]["t"], t0 + 2)
 
     def test_solana_mint_only_on_new_token_channels(self):
         mint = "So1anaMint" + "A" * 30 + "pump"  # 44 位 base58
+        evm_addr = "0x" + "ef" * 20
         A.MARKET_TAP.reset(True)
         t0 = A._mono_ms()
         g = FakeFlow("ws.gmgn.ai", "/trs_ws", "GET")
         o = FakeFlow("wsdexpri.okx.com", "/ws/v5/ipublic", "GET")
         logo = "data:image/png;base64," + "iVBORw0KGgo" + "B" * 40 + "/" + "C" * 40
-        A._market_tap_note(g, json.dumps({"channel": "trenches_delta", "data": {"t": [{"a": mint, "f": {"ls_b64": logo}}]}}), t0)
+        # trenches_delta（sol_nc_*）：只提 Solana base58，忽略 EVM 0x 与 base64 logo 子串
+        A._market_tap_note(
+            g,
+            json.dumps({"channel": "trenches_delta", "data": {"fid": "sol_nc_us", "t": [{"a": mint, "evm": evm_addr, "f": {"ls_b64": logo}}]}}),
+            t0,
+        )
+        # trs_delta 为 EVM 专属，不提 base58
+        A._market_tap_note(g, json.dumps({"channel": "trs_delta", "data": {"fid": "bscv2_nc_us", "t": [{"a": mint}]}}), t0 + 1)
         A._market_tap_note(o, json.dumps({"channel": "dex-market-memepump-new-token", "data": [{"ca": mint}]}), t0 + 3)
-        A._market_tap_note(o, json.dumps({"channel": "dex-market-memepump-update-metrics", "data": [{"ca": "Other" + "B" * 39}]}), t0 + 4)
+        A._market_tap_note(o, json.dumps({"channel": "dex-market-memepump-update-metrics", "data": [{"ca": "Other" + "B" * 39, "evm": evm_addr}]}), t0 + 4)
         af = A.MARKET_TAP.snapshot()["addrFirst"]
         self.assertEqual(set(af), {f"ws.gmgn.ai|trenches_delta|{mint}", f"wsdexpri.okx.com|dex-market-memepump-new-token|{mint}"})
-        self.assertEqual(af[f"ws.gmgn.ai|trenches_delta|{mint}"]["t"], t0)  # 大小写保留、logo 子串不入
+        self.assertEqual(af[f"ws.gmgn.ai|trenches_delta|{mint}"]["t"], t0)  # 大小写保留、logo 子串与 EVM 0x 不入
 
     def test_host_filter_and_binary_skip(self):
         A.MARKET_TAP.reset(True)
@@ -9442,14 +9468,22 @@ class TestMarketTap(unittest.TestCase):
         addr = "0x" + "cd" * 20
         A.MARKET_TAP.reset(True)
         t0 = A._mono_ms()
+        flow = FakeFlow("wsdexpri.okx.com", "/ws/v5/ipublic", "GET")
         A._market_tap_note(
-            FakeFlow("wsdexpri.okx.com", "/ws/v5/ipublic", "GET"),
+            flow,
             json.dumps({"arg": {"channel": "dex-market-new-token-logo-update"}, "data": [{"a": addr}]}),
             t0,
         )
         s = A.MARKET_TAP.snapshot()
         self.assertIn("wsdexpri.okx.com|dex-market-new-token-logo-update", s["channels"])
-        self.assertIn("wsdexpri.okx.com|dex-market-new-token-logo-update|" + addr, s["addrFirst"])
+        self.assertEqual(s["addrFirst"], {})
+        A._market_tap_note(
+            flow,
+            json.dumps({"arg": {"channel": "dex-market-memepump-new-token"}, "data": [{"ca": addr}]}),
+            t0 + 2,
+        )
+        s2 = A.MARKET_TAP.snapshot()
+        self.assertIn("wsdexpri.okx.com|dex-market-memepump-new-token|" + addr, s2["addrFirst"])
 
 
 class TestPendingReceiptDedup(unittest.TestCase):
@@ -11370,6 +11404,133 @@ class TestFomoProviderSignatureV1028(unittest.TestCase):
                 self.assertIsNone(ev.get("bodySha"))
 
 
+class TestGmgnOrderMevV1049(unittest.TestCase):
+    RUN = "run-gmgn-mev"
+    PATH = "/mrtapi/v2/swap_batch_order"
+
+    def setUp(self):
+        self.store = fresh()
+        self.store.mark_open(self.RUN)
+
+    def _submit(self, body, path=PATH, host="gmgn.ai", method="POST"):
+        text = body if isinstance(body, str) else json.dumps(body)
+        flow = FakeFlow(host, path, method, req_body=text)
+        A.addons[0].request(flow)
+        self.assertEqual(flow.request.get_text(), text)
+        self.assertEqual(flow.request.path, path)
+        return flow
+
+    @patch.object(A, "_poll_receipt", lambda *args, **kwargs: None)
+    def test_interleaved_buy_sell_keep_original_request_evidence(self):
+        buy = self._submit({"chain": "sol", "is_anti_mev": True, "anti_mev_mode": "normal",
+                            "other": "private-body-marker"}, self.PATH + "?opaque=private-query-marker")
+        sell = self._submit({"chain": "sol", "is_anti_mev": False, "anti_mev_mode": "off"},
+                            "/tapi/v1/swap_batch_order")
+        expected = [{"isAntiMev": True, "antiMevMode": "normal"}, {"isAntiMev": False, "antiMevMode": "off"}]
+        before = self.store.timeline(self.RUN)["legs"]
+        self.assertEqual([x["evidence"]["gmgnMev"] for x in before], expected)
+        # A caller mutating a snapshot, a changed request or a response cannot rewrite the observation.
+        before[0]["evidence"]["gmgnMev"]["isAntiMev"] = False
+        for flow, side, h in ((sell, "sell", "4" * 88), (buy, "buy", "5" * 88)):
+            flow.request._body = "{}"
+            flow.response = FakeResp(json.dumps({"code": 0, "data": {"orderId": side, "hash": h},
+                                                 "is_anti_mev": True, "anti_mev_mode": "secure"}))
+            A.addons[0].response(flow)
+            msg = {"channel": "tg_processed_order_info",
+                   "data": [{"oi": side, "h": h, "si": side, "ch": "sol", "st": "successful"}]}
+            A.addons[0].websocket_message(ws_frame("ws.gmgn.ai", json.dumps(msg)))
+        self.store.mark_close(self.RUN)
+        for full in (False, True):
+            tl = self.store.timeline(self.RUN, full=full)
+            evidence = [leg["evidence"] for leg in tl["legs"]]
+            self.assertEqual([e["orderFlowId"] for e in evidence], [buy.id, sell.id])
+            self.assertEqual([e["gmgnMev"] for e in evidence], expected)
+            self.assertEqual([e["success"]["side"] for e in evidence], ["buy", "sell"])
+            self.assertEqual(tl["counts"]["attempted"], 2)
+            self.assertEqual(tl["counts"]["observed"], 2)
+            self.assertEqual([x["tOrderOutMs"] for x in tl["legs"]], [x["tOrderOutMs"] for x in before])
+            self.assertNotIn("private-", json.dumps(tl))
+        events = list(self.store.events[self.RUN])
+        self.assertNotIn("private-", json.dumps(events))
+        self.assertFalse(any("gmgnMev" in e for e in events))
+
+    def test_nullable_mode_and_explicit_values_without_inference(self):
+        self._submit({"chain": "bsc", "is_anti_mev": True})
+        self._submit({"chain": "bsc", "is_anti_mev": False, "anti_mev_mode": None})
+        self._submit({"chain": "sol", "is_anti_mev": True, "anti_mev_mode": "secure"},
+                     "/td/api/v1/swap_batch_order")
+        self._submit({"chain": "sol", "is_anti_mev": True, "anti_mev_mode": "off"})
+        self._submit({"chain": "sol", "is_anti_mev": True, "data": {"anti_mev_mode": "normal"}})
+        tl = self.store.timeline(self.RUN)
+        self.assertEqual([leg["evidence"]["gmgnMev"] for leg in tl["legs"]], [
+            {"isAntiMev": True, "antiMevMode": None}, {"isAntiMev": False, "antiMevMode": None},
+            {"isAntiMev": True, "antiMevMode": "secure"}, {"isAntiMev": True, "antiMevMode": "off"},
+            {"isAntiMev": True, "antiMevMode": None},
+        ])
+        self.assertEqual(tl["counts"]["observed"], 0)
+
+    def test_missing_invalid_or_ambiguous_evidence_is_omitted(self):
+        bad = [
+            "", "null", [], [{"is_anti_mev": True}], {"anti_mev_mode": "normal"},
+            {"data": {"is_anti_mev": True}}, {"isAntiMev": True},
+            '{"is_anti_mev":true', '{"is_anti_mev":true}{}',
+            '{"is_anti_mev":false,"is_anti_mev":true}',
+            r'{"is_anti_mev":true,"is_\u0061nti_mev":true}',
+            '{"is_anti_mev":true,"anti_mev_mode":"off","anti_mev_mode":null}',
+            '{"is_anti_mev":true,"data":{"x":1,"x":1}}',
+            '{"is_anti_mev":true,"other":NaN}', '{"is_anti_mev":true,"other":Infinity}',
+            {"is_anti_mev": True, "other": "x" * 262144},
+            *({"is_anti_mev": value} for value in (0, 1, None, "true", "false", [], {})),
+            *({"chain": "bsc", "is_anti_mev": True, "anti_mev_mode": mode}
+              for mode in ("", "normal ", "NORMAL", "private-unknown-mode", 0, False, [], {})),
+        ]
+        for body in bad:
+            self._submit(body)
+        for full in (False, True):
+            tl = self.store.timeline(self.RUN, full=full)
+            self.assertEqual(len(tl["legs"]), len(bad))  # order observation itself remains intact
+            for leg in tl["legs"]:
+                self.assertNotIn("gmgnMev", leg["evidence"])
+            self.assertNotIn("private-", json.dumps(tl))
+
+    def test_only_exact_gmgn_custodial_order_route(self):
+        body = {"chain": "sol", "is_anti_mev": True, "anti_mev_mode": "normal"}
+        for path in ("/txproxy/v2/send_transaction", self.PATH + "_preview", self.PATH + "/other",
+                     "/mrtapi/v2/pre_swap_batch_order", "/other/swap_batch_order",
+                     "/quote?target=" + self.PATH):
+            self._submit(body, path)
+        self._submit(body, method="GET")
+        self._submit(body, host="gmgn.ai.invalid")
+        self._submit(body, host="sub.gmgn.ai")
+        self._submit(body, "/priapi/v6/dx/trade/multi/broadcast", host="web3.okx.com")
+        legs = self.store.timeline(self.RUN)["legs"]
+        self.assertIn("gmgn", [leg["platform"] for leg in legs])
+        self.assertIn("okx", [leg["platform"] for leg in legs])
+        for leg in legs:
+            self.assertNotIn("gmgnMev", leg["evidence"])
+
+    def test_closed_and_reopened_window_cannot_adopt_inflight_evidence(self):
+        self.store.mark_close(self.RUN)
+        with patch.object(A, "_gmgn_order_mev") as extract:
+            self._submit({"is_anti_mev": True})
+            extract.assert_not_called()
+        self.store.mark_open(self.RUN)
+        parse = A._gmgn_order_mev
+
+        def reopen(path, body):
+            obs = parse(path, body)
+            self.store.mark_close(self.RUN)
+            self.store.mark_open(self.RUN)
+            return obs
+
+        with patch.object(A, "_gmgn_order_mev", side_effect=reopen):
+            self._submit({"is_anti_mev": True})
+        self.assertEqual(self.store.timeline(self.RUN)["legs"], [])
+        self.assertFalse(self.store.events.get(self.RUN))
+        self._submit({"chain": "bsc"})
+        self.assertNotIn("gmgnMev", self.store.timeline(self.RUN)["legs"][0]["evidence"])
+
+
 class TestGmgnSellPushV1029(unittest.TestCase):
     """v10.29: GMGN tg_(processed_)order_info entries with st=="successful" and si in {buy, sell} are
     success; successEvidence carries side (GMGN = same-entry si; OKX dexData has no side field → null).
@@ -11806,7 +11967,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.10-axiom-evm-rpc-ws-v10.47")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-channels-v10.50")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12318,7 +12479,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.10-axiom-evm-rpc-ws-v10.47")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-channels-v10.50")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
@@ -14747,6 +14908,285 @@ class TestAxiomSolanaEvidenceKeys(unittest.TestCase):
             self.assertEqual(set(t.axiom_legs()[0]["successEvidence"]), set(self.KEYS))
         finally:
             t.doCleanups()
+
+
+class TestMarketTapSendTsV1048(unittest.TestCase):
+    """v10.48: single-call _wall_ms_and_iso, market-tap arrival twMs, OKX sendTimestamp
+    (sendTs + signed sendToProxyMs + okxSendToProxy nearest-rank summary), GMGN trs_delta
+    sniff/base58, and O(1) light=1 polling."""
+
+    MINT_SOL = "So1anaMintV48AA" + "A" * 25 + "pump"  # 44-char base58
+    MINT_TRS = "TrsDe1taMintV48" + "B" * 25 + "pump"  # 44-char base58
+    OTHER_B58 = "CreatorWa11et48" + "C" * 25 + "base"  # 44-char base58 (non-ca field)
+    EVM_UPPER = "0x" + "AbCd" * 10
+    EVM_LOWER = EVM_UPPER.lower()
+
+    def setUp(self):
+        fresh()
+        A.MARKET_TAP.reset(True)
+        A._WS_SNIFF_STATS.clear()
+
+    def tearDown(self):
+        A.MARKET_TAP.reset(False)
+
+    def test_wall_ms_and_iso_second_boundaries(self):
+        cases = [
+            (1797246733.999, 1797246733999, "2026-12-14T11:12:13.999Z"),
+            (1797246733.9999, 1797246733999, "2026-12-14T11:12:13.999Z"),
+            (1797246734.000, 1797246734000, "2026-12-14T11:12:14.000Z"),
+            (1797246734.0001, 1797246734000, "2026-12-14T11:12:14.000Z"),
+            (1700000000.999, 1700000000999, "2023-11-14T22:13:20.999Z"),
+            (1700000001.000, 1700000001000, "2023-11-14T22:13:21.000Z"),
+        ]
+        for now_s, exp_ms, exp_iso in cases:
+            with self.subTest(now_s=now_s):
+                ms, iso = A._wall_ms_and_iso(now_s)
+                self.assertEqual(ms, exp_ms)
+                self.assertEqual(iso, exp_iso)
+                with patch.object(A.time, "time", return_value=now_s):
+                    self.assertEqual(A._wall_iso(), exp_iso)
+
+    def test_okx_new_token_send_timestamp_solana_evm_and_negative_cross_clock(self):
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797246733.500)
+        payload = json.dumps({
+            "arg": {"channel": "dex-market-memepump-new-token", "chainIndex": "501"},
+            "data": [
+                # JSON int sendTimestamp, positive delta (+120ms), plus non-ca base58 field
+                {"ca": self.MINT_SOL, "sendTimestamp": t_wall_ms - 120, "dev": self.OTHER_B58},
+                # Trimmed numeric string sendTimestamp, uppercase EVM ca, negative cross-clock (-45ms preserved!)
+                {"ca": self.EVM_UPPER, "sendTimestamp": f"  {t_wall_ms + 45} \n"},
+                # Duplicate ca later in same frame: first sendTimestamp must win
+                {"ca": self.MINT_SOL, "sendTimestamp": t_wall_ms - 999},
+            ],
+        })
+        A.MARKET_TAP.note("wsdexpri.okx.com", payload, 100.5, t_wall_ms, t_wall_iso)
+        # Second frame for same ca must not overwrite first observation
+        A.MARKET_TAP.note(
+            "wsdexpri.okx.com",
+            json.dumps({"arg": {"channel": "dex-market-memepump-new-token"}, "data": [{"ca": self.MINT_SOL, "sendTimestamp": t_wall_ms}]}),
+            200.5, t_wall_ms + 500, A._wall_iso_from_ms(t_wall_ms + 500),
+        )
+        af = A.MARKET_TAP.snapshot()["addrFirst"]
+        sol_rec = af[f"wsdexpri.okx.com|dex-market-memepump-new-token|{self.MINT_SOL}"]
+        self.assertEqual(sol_rec["t"], 100.5)
+        self.assertEqual(sol_rec["tw"], t_wall_iso)
+        self.assertEqual(sol_rec["twMs"], t_wall_ms)
+        self.assertEqual(sol_rec["sendTs"], t_wall_ms - 120)
+        self.assertEqual(sol_rec["sendToProxyMs"], 120)
+
+        evm_rec = af[f"wsdexpri.okx.com|dex-market-memepump-new-token|{self.EVM_LOWER}"]
+        self.assertEqual(evm_rec["twMs"], t_wall_ms)
+        self.assertEqual(evm_rec["sendTs"], t_wall_ms + 45)
+        self.assertEqual(evm_rec["sendToProxyMs"], -45)  # negative cross-clock preserved, never clamped
+
+        other_rec = af[f"wsdexpri.okx.com|dex-market-memepump-new-token|{self.OTHER_B58}"]
+        self.assertEqual(other_rec["twMs"], t_wall_ms)
+        self.assertNotIn("sendTs", other_rec)
+        self.assertNotIn("sendToProxyMs", other_rec)
+
+        # Dot-delimited subdomain of wsdexpri.okx.com also extracts sendTimestamp; look-alike / non-OKX hosts do not
+        sub_mint = "SubDomainMint48" + "D" * 25 + "pump"
+        A.MARKET_TAP.note(
+            "edge.wsdexpri.okx.com",
+            json.dumps({"arg": {"channel": "dex-market-memepump-new-token"}, "data": [{"ca": sub_mint, "sendTimestamp": t_wall_ms - 30}]}),
+            105.0, t_wall_ms, t_wall_iso,
+        )
+        sub_rec = A.MARKET_TAP.snapshot()["addrFirst"][f"edge.wsdexpri.okx.com|dex-market-memepump-new-token|{sub_mint}"]
+        self.assertEqual(sub_rec["sendTs"], t_wall_ms - 30)
+        self.assertEqual(sub_rec["sendToProxyMs"], 30)
+
+        spoof_mint = "SpoofHostMint48" + "E" * 25 + "pump"
+        with patch.object(A.json, "loads", side_effect=AssertionError("json.loads must not run on non-OKX hosts/channels")):
+            A.MARKET_TAP.note(
+                "ws.gmgn.ai",
+                json.dumps({"channel": "dex-market-memepump-new-token", "data": [{"ca": spoof_mint, "sendTimestamp": t_wall_ms - 10}]}),
+                110.0, t_wall_ms, t_wall_iso,
+            )
+            A.MARKET_TAP.note(
+                "evilwsdexpri.okx.com",
+                json.dumps({"channel": "dex-market-memepump-new-token", "data": [{"ca": spoof_mint, "sendTimestamp": t_wall_ms - 10}]}),
+                111.0, t_wall_ms, t_wall_iso,
+            )
+            A.MARKET_TAP.note(
+                "wsdexpri.okx.com",
+                json.dumps({"arg": {"channel": "dex-market-memepump-update-metrics"}, "data": [{"ca": self.EVM_UPPER, "sendTimestamp": t_wall_ms - 10}]}),
+                112.0, t_wall_ms, t_wall_iso,
+            )
+        snap2 = A.MARKET_TAP.snapshot()
+        af2 = snap2["addrFirst"]
+        self.assertNotIn("sendTs", af2[f"ws.gmgn.ai|dex-market-memepump-new-token|{spoof_mint}"])
+        self.assertIn("wsdexpri.okx.com|dex-market-memepump-update-metrics", snap2["channels"])
+        self.assertNotIn(f"wsdexpri.okx.com|dex-market-memepump-update-metrics|{self.EVM_LOWER}", af2)
+
+    def test_create_time_only_and_invalid_send_timestamp_no_fallback(self):
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797246734.250)
+        cases = [
+            ("CreateTime1n1yA" + "1" * 25 + "pump", {"createTime": t_wall_ms - 200}),
+            ("Boo1TrueSendTsA" + "2" * 25 + "pump", {"sendTimestamp": True, "createTime": t_wall_ms - 200}),
+            ("SecondsNotMsTsA" + "3" * 25 + "pump", {"sendTimestamp": 1797246734, "createTime": t_wall_ms - 200}),
+            ("F1oatSendTsVa1A" + "4" * 25 + "pump", {"sendTimestamp": float(t_wall_ms - 50)}),
+            ("NonDigitStrTsAA" + "5" * 25 + "pump", {"sendTimestamp": "not-a-ts"}),
+            ("NegStrSendTsAAA" + "6" * 25 + "pump", {"sendTimestamp": "-1797246734000"}),
+            ("NoneSendTsVa1AA" + "7" * 25 + "pump", {"sendTimestamp": None, "createTime": t_wall_ms - 200}),
+        ]
+        payload = json.dumps({
+            "arg": {"channel": "dex-market-memepump-new-token"},
+            "data": [{"ca": ca, **fields} for ca, fields in cases],
+        })
+        A.MARKET_TAP.note("wsdexpri.okx.com", payload, 50.0, t_wall_ms, t_wall_iso)
+        af = A.MARKET_TAP.snapshot()["addrFirst"]
+        for ca, _ in cases:
+            rec = af[f"wsdexpri.okx.com|dex-market-memepump-new-token|{ca}"]
+            self.assertEqual(rec["twMs"], t_wall_ms)
+            self.assertNotIn("sendTs", rec)
+            self.assertNotIn("sendToProxyMs", rec)
+        self.assertEqual(A.MARKET_TAP.snapshot()["okxSendToProxy"], {"n": 0, "method": "nearest-rank"})
+
+    def test_ws_sniff_trenches_delta_trs_delta_and_okx_without_mutating_bytes(self):
+        # GMGN: trenches_delta (Solana-only) + trs_delta (EVM-only: bscv2_nc_* / rb_nc_*) + ignored noise, via tcp_message without altering forwarded bytes
+        evm_ignored_on_trenches = "0x" + "1234" * 10
+        evm_rb = "0x" + "9876" * 10
+        f_gmgn = FakeFlow("ws.gmgn.ai", "/trs_ws", "GET")
+        sn_g = A._WsSniff("ws.gmgn.ai", "")
+        f_gmgn.metadata[A._WS_SNIFF_KEY] = sn_g
+        m_trenches = json.dumps({"channel": "trenches_delta", "data": {"fid": "sol_nc_us", "t": [{"a": self.MINT_SOL, "evm": evm_ignored_on_trenches}]}}).encode()
+        m_trs = json.dumps({"channel": "trs_delta", "data": {"fid": "bscv2_nc_us", "t": [{"a": self.MINT_TRS}, {"a": self.EVM_UPPER}, {"a": evm_rb, "fid": "rb_nc_us"}]}}).encode()
+        m_noise = json.dumps({"channel": "heartbeat", "data": {"a": self.OTHER_B58, "evm": evm_ignored_on_trenches}}).encode()
+        wire_g = _ws_server_frame(m_noise) + _ws_server_frame(m_trenches) + _ws_server_frame(m_trs)
+        wire_g_copy = bytes(wire_g)
+        msg_g = types.SimpleNamespace(content=wire_g, from_client=False)
+        f_gmgn.messages = [msg_g]
+        with patch.object(A.time, "time", return_value=1797246735.125):
+            A.SpeedexHkTiming().tcp_message(f_gmgn)
+        self.assertEqual(msg_g.content, wire_g_copy)  # passive read-only: bytes never altered
+        self.assertEqual((sn_g.msgs, sn_g.hits), (3, 2))
+
+        # OKX: permessage-deflate dex-market-memepump-new-token + ignored update-metrics
+        t_wall_s = 1797246735.500
+        t_wall_ms = int(t_wall_s * 1000)
+        okx_noise = json.dumps({"arg": {"channel": "dex-market-memepump-update-metrics"}, "data": [{"ca": self.OTHER_B58, "evm": evm_ignored_on_trenches}]}).encode()
+        okx_new = json.dumps({
+            "arg": {"channel": "dex-market-memepump-new-token", "chainIndex": "501"},
+            "data": [{"ca": self.MINT_SOL, "sendTimestamp": t_wall_ms - 88}],
+        }).encode()
+        comp = _deflate_msgs([okx_noise, okx_new])
+        wire_o = _ws_server_frame(comp[0], rsv1=True) + _ws_server_frame(comp[1], rsv1=True)
+        wire_o_copy = bytes(wire_o)
+        f_okx = FakeFlow("wsdexpri.okx.com", "/ws/v5/ipublic", "GET")
+        sn_o = A._WsSniff("wsdexpri.okx.com", "permessage-deflate")
+        f_okx.metadata[A._WS_SNIFF_KEY] = sn_o
+        msg_o = types.SimpleNamespace(content=wire_o, from_client=False)
+        f_okx.messages = [msg_o]
+        with patch.object(A.time, "time", return_value=t_wall_s):
+            A.SpeedexHkTiming().tcp_message(f_okx)
+        self.assertEqual(msg_o.content, wire_o_copy)
+        self.assertEqual((sn_o.msgs, sn_o.hits), (2, 1))
+
+        af = A.MARKET_TAP.snapshot()["addrFirst"]
+        self.assertIn(f"ws.gmgn.ai|trenches_delta|{self.MINT_SOL}", af)
+        self.assertEqual(af[f"ws.gmgn.ai|trenches_delta|{self.MINT_SOL}"]["twMs"], 1797246735125)
+        self.assertNotIn(f"ws.gmgn.ai|trenches_delta|{evm_ignored_on_trenches}", af)
+        self.assertNotIn(f"ws.gmgn.ai|trs_delta|{self.MINT_TRS}", af)
+        self.assertIn(f"ws.gmgn.ai|trs_delta|{self.EVM_LOWER}", af)
+        self.assertIn(f"ws.gmgn.ai|trs_delta|{evm_rb}", af)
+        self.assertEqual(af[f"ws.gmgn.ai|trs_delta|{self.EVM_LOWER}"]["twMs"], 1797246735125)
+        self.assertNotIn(f"ws.gmgn.ai|heartbeat|{self.OTHER_B58}", af)
+        self.assertNotIn(f"ws.gmgn.ai|heartbeat|{evm_ignored_on_trenches}", af)
+        okx_rec = af[f"wsdexpri.okx.com|dex-market-memepump-new-token|{self.MINT_SOL}"]
+        self.assertEqual(okx_rec["twMs"], t_wall_ms)
+        self.assertEqual(okx_rec["tw"], "2026-12-14T11:12:15.500Z")
+        self.assertEqual(okx_rec["sendTs"], t_wall_ms - 88)
+        self.assertEqual(okx_rec["sendToProxyMs"], 88)
+
+    def test_http_market_tap_full_summary_and_light_omits_addrs_and_summary(self):
+        # Empty tap first
+        code, full0 = _http_json("GET", "http://127.0.0.1:8072/market-tap")
+        self.assertEqual(code, 200)
+        self.assertEqual(full0["marketTap"]["okxSendToProxy"], {"n": 0, "method": "nearest-rank"})
+        self.assertEqual(full0["marketTap"]["addrFirst"], {})
+        code_l, light0 = _http_json("GET", "http://127.0.0.1:8072/market-tap?light=1")
+        self.assertEqual(code_l, 200)
+        self.assertNotIn("addrFirst", light0["marketTap"])
+        self.assertNotIn("okxSendToProxy", light0["marketTap"])
+        self.assertEqual(light0["marketTap"]["addrCount"], 0)
+
+        # Populate 10 OKX sendToProxyMs values (unsorted, including negatives) + 1 GMGN trs_delta without sendTs
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797246736.000)
+        deltas = [80, -45, 300, 0, 25, -10, 120, 12, 55, 40]
+        # Sorted: [-45, -10, 0, 12, 25, 40, 55, 80, 120, 300] (n=10)
+        # nearest-rank ceil(p*10/100)-1: p25->idx 2 (0), p50->idx 4 (25), p75->idx 7 (80), p90->idx 8 (120)
+        data = [
+            {"ca": f"0x{i:040x}", "sendTimestamp": t_wall_ms - d}
+            for i, d in enumerate(deltas, start=1)
+        ]
+        A.MARKET_TAP.note(
+            "wsdexpri.okx.com",
+            json.dumps({"arg": {"channel": "dex-market-memepump-new-token"}, "data": data}),
+            10.0, t_wall_ms, t_wall_iso,
+        )
+        A.MARKET_TAP.note(
+            "ws.gmgn.ai",
+            json.dumps({"channel": "trs_delta", "data": {"fid": "bscv2_nc_us", "t": [{"a": self.EVM_UPPER}]}}),
+            11.0, t_wall_ms, t_wall_iso,
+        )
+
+        code, full = _http_json("GET", "http://127.0.0.1:8072/market-tap")
+        self.assertEqual(code, 200)
+        mt = full["marketTap"]
+        self.assertEqual(len(mt["addrFirst"]), 11)
+        self.assertEqual(mt["okxSendToProxy"], {
+            "n": 10,
+            "method": "nearest-rank",
+            "min": -45,
+            "p25": 0,
+            "p50": 25,
+            "p75": 80,
+            "p90": 120,
+            "max": 300,
+        })
+
+        code_l, light = _http_json("GET", "http://127.0.0.1:8072/market-tap?light=1")
+        self.assertEqual(code_l, 200)
+        mtl = light["marketTap"]
+        self.assertNotIn("addrFirst", mtl)
+        self.assertNotIn("okxSendToProxy", mtl)
+        self.assertEqual(mtl["addrCount"], 11)
+        self.assertNotIn("okxSendToProxy", A.MARKET_TAP.snapshot(include_summary=False))
+
+    def test_oversized_okx_frame_malformed_json_and_item_cap_degrade_safely(self):
+        t_wall_ms, t_wall_iso = A._wall_ms_and_iso(1797246737.000)
+        # > 65536 bytes: must skip json.loads completely and still record head[:20000] addresses with twMs
+        big = json.dumps({
+            "arg": {"channel": "dex-market-memepump-new-token"},
+            "data": [{"ca": self.MINT_SOL, "sendTimestamp": t_wall_ms - 50, "pad": "x" * 70000}],
+        })
+        self.assertGreater(len(big), 65536)
+        with patch.object(A.json, "loads", side_effect=AssertionError("json.loads must not run for >65536 frame")):
+            A.MARKET_TAP.note("wsdexpri.okx.com", big, 20.0, t_wall_ms, t_wall_iso)
+        rec = A.MARKET_TAP.snapshot()["addrFirst"][f"wsdexpri.okx.com|dex-market-memepump-new-token|{self.MINT_SOL}"]
+        self.assertEqual(rec["twMs"], t_wall_ms)
+        self.assertNotIn("sendTs", rec)
+        self.assertNotIn("sendToProxyMs", rec)
+
+        # Malformed JSON <= 65536: degrades safely without raising
+        bad = '{"arg":{"channel":"dex-market-memepump-new-token"},"data":[{"ca":"' + self.EVM_UPPER + '","sendTimestamp":'
+        A.MARKET_TAP.note("wsdexpri.okx.com", bad, 21.0, t_wall_ms, t_wall_iso)
+        rec_bad = A.MARKET_TAP.snapshot()["addrFirst"][f"wsdexpri.okx.com|dex-market-memepump-new-token|{self.EVM_LOWER}"]
+        self.assertEqual(rec_bad["twMs"], t_wall_ms)
+        self.assertNotIn("sendTs", rec_bad)
+
+        # > 64 items cap: 65th item does not get sendTs
+        A.MARKET_TAP.reset(True)
+        items = [{"ca": f"0x{i:040x}", "sendTimestamp": t_wall_ms - i} for i in range(1, 70)]
+        payload_70 = json.dumps({"arg": {"channel": "dex-market-memepump-new-token"}, "data": items})
+        self.assertLessEqual(len(payload_70), 65536)
+        A.MARKET_TAP.note("wsdexpri.okx.com", payload_70, 22.0, t_wall_ms, t_wall_iso)
+        af = A.MARKET_TAP.snapshot()["addrFirst"]
+        self.assertEqual(af[f"wsdexpri.okx.com|dex-market-memepump-new-token|0x{64:040x}"]["sendToProxyMs"], 64)
+        k65 = f"wsdexpri.okx.com|dex-market-memepump-new-token|0x{65:040x}"
+        self.assertIn(k65, af)  # still within head[:20000] regex
+        self.assertNotIn("sendTs", af[k65])
+        self.assertEqual(A.MARKET_TAP.snapshot()["okxSendToProxy"]["n"], 64)
 
 
 if __name__ == "__main__":

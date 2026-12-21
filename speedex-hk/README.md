@@ -698,6 +698,72 @@ Records Axiom's inbound QuickNode WSS `eth_subscription` receipt push on the alr
 EU consumer: `web/shared-push-timing.mjs` (`AXIOM_RPC_RECEIPT_APIS`) and `scripts/lib/detail-invariants.mjs` (D41)
 accept both `eth_getTransactionReceipt` and `eth_subscription` on `rpc-receipt`.
 
+## 2026.12.14-market-tap-sendts-v10.48
+
+Upgrades `market-tap` to capture exact proxy arrival epoch `twMs`, OKX `sendTimestamp` (`sendTs` / `sendToProxyMs` /
+`okxSendToProxy`), and GMGN `trs_delta`, while fixing cross-second `_wall_iso()` split reads with minimal hot-path
+CPU overhead (zero extra work when `market-tap` is OFF).
+
+- **Single-call wall clock (`_wall_ms_and_iso`)**: derives `(ms, iso)` from one `time.time()` read via
+  `divmod(int(now_s * 1000), 1000)`, eliminating 1000 ms cross-second mismatches when `gmtime()` and `time.time()`
+  straddled a second boundary. `_wall_iso()` delegates to `_wall_ms_and_iso()[1]`.
+- **Arrival `twMs` and OKX `sendTimestamp`**: `_WsSniff.feed` / `_market_tap_note` / `_MarketTap.note` freeze `twMs`
+  at hook/entry before frame decode, zlib inflate, or JSON parsing; every `addrFirst` entry records `twMs` alongside
+  `t`/`tw`/`ch`. ONLY on `wsdexpri.okx.com` (exact or dot-delimited subdomain) channel `dex-market-memepump-new-token`
+  with decoded length `≤ 65536` bytes, `_MarketTap.note` runs `json.loads` over up to 64 `data` items, validates `ca`
+  (exact EVM `0x`+40 hex lowercased or base58 32..44 case-preserved), parses `sendTimestamp` only (`int` non-bool or
+  trimmed ASCII digit string `≥ 1_000_000_000_000`; never falls back to `createTime`), and attaches `sendTs` and signed
+  `sendToProxyMs = twMs - sendTs` (negative cross-clock values kept as observed, never clamped). Other channels/hosts
+  never invoke `json.loads`.
+- **Summary vs light poll**: full `GET /market-tap` includes `okxSendToProxy` nearest-rank summary
+  (`{n, method: "nearest-rank", min, p25, p50, p75, p90, max}`, or `{"n": 0, "method": "nearest-rank"}` when empty);
+  `GET /market-tap?light=1` omits both `addrFirst` and `okxSendToProxy` (keeps `addrCount`) so 10 s load polls stay
+  O(1).
+- **GMGN `trs_delta` sniff**: added `b"trs_delta"` to `_WS_SNIFF_NEEDLES` (passive read-only observation; forwarded
+  bytes untouched; address-family channel gating refined in `v10.50` below).
+- **Unchanged**: units (`allow_hosts`), `install.sh`, trade-order/success hooks, `schemaVersion`.
+- **Tests**: `TestMarketTapSendTsV1048`.
+
+## 2026.12.21-gmgn-mev-v10.49
+
+The request hook observes GMGN buy and sell orders inside the existing capture window. Only `POST gmgn.ai`
+with a complete path matching `/(mrtapi|tapi|td/api)/v[0-9]+/swap_batch_order` qualifies. The query is ignored.
+The hook reads the original top-level fields, rechecks the window epoch and freezes the pair on that flow’s
+order leg. Both default and `full=1` timelines expose the same optional `legs[].evidence.gmgnMev` object.
+
+| Output | Observed JSON value |
+| --- | --- |
+| `isAntiMev` | `is_anti_mev` must be a boolean, including `false` |
+| `antiMevMode` | `anti_mev_mode` must be `"normal"`, `"secure"` or `"off"`. Omitted or explicit null yields `null` |
+
+Malformed JSON, duplicate keys at any depth, bodies over 262144 decoded characters, a missing or invalid flag
+or an unknown mode omit the whole object. Missing evidence leaves the setting unknown. These fields describe
+the request observed by the proxy. They cannot establish how the platform executed the trade.
+
+No new request identifiers, digests, raw values outside the two fields or logs are added. Forwarded bytes,
+`allow_hosts`, identity binding, timing, success rules and `schemaVersion` are unchanged.
+Offline coverage lives in `TestGmgnOrderMevV1049`.
+
+## 2026.12.21-market-tap-channels-v10.50
+
+Restricts `market-tap` `addrFirst` extraction in `_MarketTap.note` to each live discovery channel's actual address
+family, removing legacy/superseded extraction on non-discovery channels and mismatched address families:
+
+- **`_MARKET_EVM_CHANNELS = frozenset(("trs_delta", "dex-market-memepump-new-token"))`**: EVM `0x[0-9a-fA-F]{40}`
+  extraction runs only on GMGN `trs_delta` (`bscv2_nc_*` / `rb_nc_*` on `ws.gmgn.ai` `/trs_ws`) and OKX
+  `dex-market-memepump-new-token` (`wsdexpri.okx.com` `/ws/v5/ipublic`). Superseded EVM extraction on `trenches_delta`
+  and non-discovery channels (`public_broadcast`, `dex-market-new-token-logo-update`,
+  `dex-market-memepump-update-metrics`, etc.) is deleted so non-discovery frames cannot pollute the bounded `addrFirst`
+  FIFO.
+- **`_MARKET_B58_CHANNELS = frozenset(("trenches_delta", "dex-market-memepump-new-token"))`**: quoted 32..44-char
+  Solana base58 extraction runs only on GMGN `trenches_delta` (`sol_nc_*`) and OKX `dex-market-memepump-new-token`
+  (`trs_delta` is EVM-only and no longer extracts base58).
+- **Non-discovery frames & OKX `sendTimestamp`**: non-discovery frames on `_MARKET_TAP_HOSTS` still increment `frames`,
+  `bytes`, and `channels[f"{host}|{ch or '-'}"]`. OKX `dex-market-memepump-new-token` `sendTimestamp` parsing (`sendTs`,
+  `sendToProxyMs`, `okxSendToProxy`), `_WS_SNIFF_NEEDLES`, `allow_hosts`, trade hooks, and `schemaVersion` are
+  unchanged.
+- **Tests**: `TestMarketTap` and `TestMarketTapSendTsV1048`.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

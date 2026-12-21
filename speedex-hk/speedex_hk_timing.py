@@ -162,6 +162,7 @@ import hashlib
 import http.client
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import re
@@ -464,7 +465,23 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # Non-receipt frames (newHeads, newPendingTransactions, eth_subscribe acks) are ignored; rejects count under
 # axiomEvmRpc.rpc-receipt.ws.<label>. URL path (provider token), headers and bodies are never kept. Units,
 # allow_hosts, schemaVersion and other platforms unchanged.
-ADDON_VERSION = "2026.12.10-axiom-evm-rpc-ws-v10.47"
+# v10.48 (2026-12-14): market-tap arrival wall-clock `twMs`, OKX `sendTimestamp` extraction, and GMGN `trs_delta` sniff.
+# Single-call `_wall_ms_and_iso` fixes cross-second 1000ms split reads in `_wall_iso`. `_MarketTap.note` freezes arrival
+# `twMs`/`tw` before decode/parse and records `twMs` on every `addrFirst` entry; ONLY on `wsdexpri.okx.com` (exact or
+# dot-subdomain) channel `dex-market-memepump-new-token` (≤ 64 KiB, first 64 `data` items), parses JSON for per-entry
+# `ca` + `sendTimestamp` (no fallback to `createTime`) and attaches `sendTs` + signed `sendToProxyMs` (never clamped).
+# Full `GET /market-tap` adds nearest-rank summary `okxSendToProxy`; `GET /market-tap?light=1` omits both `addrFirst`
+# and `okxSendToProxy` (O(1) poll). `_WS_SNIFF_NEEDLES` and `_MARKET_B58_CHANNELS` add GMGN `trs_delta`. Zero extra
+# work when market-tap is OFF; allow_hosts, trade hooks, and schemaVersion unchanged.
+# v10.49 (2026-12-21): freeze the two GMGN swap_batch_order MEV fields on the request's own
+# timeline leg. Diagnostic only, with no change to interception, anchors, timing or success.
+# v10.50 (2026-12-21): channel-strict market-tap address extraction. `_MarketTap.note` restricts
+# EVM `0x` extraction to `_MARKET_EVM_CHANNELS = frozenset(("trs_delta", "dex-market-memepump-new-token"))`
+# and Solana base58 extraction to `_MARKET_B58_CHANNELS = frozenset(("trenches_delta", "dex-market-memepump-new-token"))`,
+# removing EVM extraction on Solana-only `trenches_delta` and non-discovery channels and base58
+# extraction on EVM-only `trs_delta` (`bscv2_nc_*` / `rb_nc_*`). Non-discovery frames still count
+# `frames`, `bytes`, and `channels`.
+ADDON_VERSION = "2026.12.21-market-tap-channels-v10.50"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -2447,6 +2464,34 @@ _GMGN_HASH_KEYS = (
     "txId",
     "signature",
 )
+
+
+def _gmgn_order_mev(path, body):
+    """Called only for gmgn.ai POST orders. Keep the two top-level values or no evidence."""
+    if not re.fullmatch(r"/(?:mrtapi|tapi|td/api)/v[0-9]+/swap_batch_order", path):
+        return None
+    if not isinstance(body, str) or not 2 <= len(body) <= 262144:
+        return None
+
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def reject_constant(_):
+        raise ValueError  # json.loads otherwise accepts NaN and infinities
+
+    try:
+        obj = json.loads(body, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("is_anti_mev"), bool):
+        return None
+    mode = obj.get("anti_mev_mode")
+    if mode not in (None, "normal", "secure", "off"):
+        return None
+    return obj["is_anti_mev"], mode
 
 
 def _gmgn_resp_ids(text):
@@ -5303,7 +5348,7 @@ class Store:
                     self._freeze_run_locked(r)
             return None
 
-    def order_in_open_window(self, window, platform, chain, ev, exec_sig=None):
+    def order_in_open_window(self, window, platform, chain, ev, exec_sig=None, *, gmgn_mev=None):
         """解析结束后只复验入口捕获的 runId+epoch；失效则丢弃，绝不重新选窗。
         窗口复验、事件和腿写入同锁，覆盖 close、TTL、新窗与同 runId 重开。"""
         with self.lock:
@@ -5360,6 +5405,8 @@ class Store:
             leg = self._new_leg_locked(rid, platform, chain, ev)
             if leg is None:
                 return None, None
+            if platform == "gmgn" and gmgn_mev is not None:
+                leg["_gmgnMev"] = gmgn_mev  # immutable pair, frozen with this flow under the window lock
             if sign is not None:
                 if sign.get("missing"):
                     leg["_fomoSignMissing"] = sign["missing"]
@@ -7253,6 +7300,10 @@ class Store:
                         "mergedIntoFlowId": x.get(
                             "_mergedIntoFlowId"
                         ),  # dup 腿 → formal 腿 orderFlowId
+                        **({"gmgnMev": {
+                            "isAntiMev": x["_gmgnMev"][0],
+                            "antiMevMode": x["_gmgnMev"][1],
+                        }} if "_gmgnMev" in x else {}),
                         # v10.23：本腿 Relay 帧诊断（私有 raw；public DTO 未登记 → drop）
                         **({"relayWs": {
                             "routed": x["_relayWs"].get("routed", 0),
@@ -7532,11 +7583,20 @@ def _short_hash(h):
     return h[:10] + "…" + h[-6:] if len(h) > 20 else h
 
 
+def _wall_iso_from_ms(ms):
+    sec, rem = divmod(ms, 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(sec)) + f".{rem:03d}Z"
+
+
+def _wall_ms_and_iso(now_s=None):
+    if now_s is None:
+        now_s = time.time()
+    ms = int(now_s * 1000)
+    return ms, _wall_iso_from_ms(ms)
+
+
 def _wall_iso():
-    return (
-        time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-        + f".{int((time.time() % 1) * 1000):03d}Z"
-    )
+    return _wall_ms_and_iso()[1]
 
 
 def _mono_ms():
@@ -7976,19 +8036,73 @@ def _classify_ws(host):
     return None
 
 
-# ── market tap（行情观测支线，与订单锚管线完全分离；2026-09-22 v10.1-mkt-tap1）──
-# 只观测行情 WS host 的 server→client 文本帧：channel、帧长、首见 0x 地址（有界 FIFO）。
-# 不存完整 payload/query/auth header；t 为 websocket_message 入口 mono（observer time，
-# 同进程同钟，跨 host 直接可比）。不依赖开窗（mark），由控制面显式开关，默认关闭。
+# ── market tap（行情观测支线，与订单锚管线完全分离；2026-09-22 v10.1-mkt-tap1 / v10.50 频道门控）──
+# 只观测行情 WS host 的 server→client 文本帧：channel、帧长，以及发现频道内的首见合约地址（有界 FIFO）：
+#   - EVM `0x`（40 hex）：仅 `_MARKET_EVM_CHANNELS`（GMGN `trs_delta` `bscv2_nc_*`/`rb_nc_*`、OKX `dex-market-memepump-new-token`）
+#   - Solana base58（引号定界 32..44 位，排除 base64 logo 子串与 87-88 位签名）：仅 `_MARKET_B58_CHANNELS`（GMGN `trenches_delta` `sol_nc_*`、OKX `dex-market-memepump-new-token`）
+# 非发现频道只计 `frames`/`bytes`/`channels`，不写 `addrFirst`。不存完整 payload/query/auth header；
+# t 为 websocket_message 入口 mono（observer time，同进程同钟，跨 host 直接可比）。不依赖开窗（mark），由控制面显式开关，默认关闭。
 _MARKET_TAP_HOSTS = ("ws.gmgn.ai", "wsdexpri.okx.com")
 _MARKET_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _MARKET_CH_RE = re.compile(r'"channel"\s*:\s*"([^"]{1,80})"')
 _MARKET_TAP_MAX_ADDR = 60000
-# Solana mint 首见（2026-10-07 新币发现 profiling）：base58 只在新币频道抽取，且须为完整
-# JSON 字符串值（引号定界）——行情/指标频道地址密集，全量抽取会冲刷有界 FIFO；
-# 引号定界排除 base64 logo 子串与 87-88 位签名。
 _MARKET_B58_RE = re.compile(r'"([1-9A-HJ-NP-Za-km-z]{32,44})"')
+_MARKET_B58_EXACT_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
+_MARKET_EVM_CHANNELS = frozenset(("trs_delta", "dex-market-memepump-new-token"))
 _MARKET_B58_CHANNELS = frozenset(("trenches_delta", "dex-market-memepump-new-token"))
+_OKX_NEW_TOKEN_CH = "dex-market-memepump-new-token"
+_OKX_NEW_TOKEN_HOST = "wsdexpri.okx.com"
+_OKX_NEW_TOKEN_JSON_MAX = 65536
+_OKX_NEW_TOKEN_MAX_ITEMS = 64
+_OKX_SEND_TS_MIN = 1_000_000_000_000
+
+
+def _parse_okx_send_ts(v):
+    """Parse OKX sendTimestamp (epoch ms >= 1e12) from int (not bool) or trimmed ASCII digit string; no fallback."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= _OKX_SEND_TS_MIN else None
+    if isinstance(v, str):
+        s = v.strip()
+        if s and len(s) <= 20 and s.isascii() and s.isdigit():
+            ts = int(s)
+            return ts if ts >= _OKX_SEND_TS_MIN else None
+    return None
+
+
+def _norm_market_ca(ca):
+    if not isinstance(ca, str):
+        return None
+    if _MARKET_ADDR_RE.fullmatch(ca):
+        return ca.lower()
+    if _MARKET_B58_EXACT_RE.fullmatch(ca):
+        return ca
+    return None
+
+
+def _nearest_rank_summary(values):
+    xs = sorted(
+        x for x in values
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    )
+    n = len(xs)
+    if not n:
+        return {"n": 0, "method": "nearest-rank"}
+
+    def _pick(p):
+        return xs[min(n - 1, max(0, (p * n + 99) // 100 - 1))]
+
+    return {
+        "n": n,
+        "method": "nearest-rank",
+        "min": xs[0],
+        "p25": _pick(25),
+        "p50": _pick(50),
+        "p75": _pick(75),
+        "p90": _pick(90),
+        "max": xs[-1],
+    }
 
 
 class _MarketTap:
@@ -8016,7 +8130,11 @@ class _MarketTap:
         with self.lock:
             self.enabled = enabled
 
-    def note(self, host, content, t_obs):
+    def note(self, host, content, t_obs, t_wall_ms=None, t_wall_iso=None):
+        if t_wall_ms is None:
+            t_wall_ms, t_wall_iso = _wall_ms_and_iso()
+        elif t_wall_iso is None:
+            t_wall_iso = _wall_iso_from_ms(t_wall_ms)
         # mitmproxy WS 消息 content 是 bytes——utf8 归一后抽取；无法解码则只计体量
         n = len(content) if isinstance(content, (str, bytes, bytearray)) else 0
         if isinstance(content, (bytes, bytearray)):
@@ -8029,6 +8147,37 @@ class _MarketTap:
         if head:
             m = _MARKET_CH_RE.search(head[:4000])
             ch = m.group(1) if m else None
+        addrs = None
+        okx_send_ts = None
+        if head:
+            addrs = set()
+            if ch in _MARKET_EVM_CHANNELS:
+                addrs.update(_MARKET_ADDR_RE.findall(head))
+            if ch in _MARKET_B58_CHANNELS:
+                addrs.update(_MARKET_B58_RE.findall(head))
+            if (
+                ch == _OKX_NEW_TOKEN_CH
+                and (host == _OKX_NEW_TOKEN_HOST or host.endswith("." + _OKX_NEW_TOKEN_HOST))
+                and isinstance(content, str)
+                and len(content) <= _OKX_NEW_TOKEN_JSON_MAX
+            ):
+                okx_send_ts = {}
+                try:
+                    obj = json.loads(content)
+                except Exception:
+                    obj = None
+                if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+                    for e in obj["data"][:_OKX_NEW_TOKEN_MAX_ITEMS]:
+                        if not isinstance(e, dict):
+                            continue
+                        norm_ca = _norm_market_ca(e.get("ca"))
+                        if norm_ca is None:
+                            continue
+                        addrs.add(norm_ca)
+                        if norm_ca not in okx_send_ts:
+                            send_ts = _parse_okx_send_ts(e.get("sendTimestamp"))
+                            if send_ts is not None:
+                                okx_send_ts[norm_ca] = send_ts
         with self.lock:
             self.frames += 1
             self.bytes += n
@@ -8040,32 +8189,52 @@ class _MarketTap:
                 c["frames"] += 1
                 c["bytes"] += n
                 c["lastT"] = t_obs
-            if not head:
+            if not addrs:
                 return
-            addrs = set(_MARKET_ADDR_RE.findall(head))
-            if ch in _MARKET_B58_CHANNELS:
-                addrs.update(_MARKET_B58_RE.findall(head))
             for a in addrs:
                 # 按 host|channel|addr 记首见——同一地址可能先后到达多个频道，
                 # host 级首见由消费端取 min 归并（同订阅面竞速需要频道级粒度）
-                key = f"{host}|{ch or '-'}|{a.lower() if a.startswith('0x') else a}"  # base58 区分大小写
+                norm_a = a.lower() if a.startswith("0x") else a  # base58 区分大小写
+                key = f"{host}|{ch or '-'}|{norm_a}"
                 if key in self.addr_first:
                     continue
                 while len(self._order) >= _MARKET_TAP_MAX_ADDR:
                     self.addr_first.pop(self._order.popleft(), None)
                 self._order.append(key)
-                self.addr_first[key] = {"t": t_obs, "tw": _wall_iso(), "ch": ch}
+                rec = {"t": t_obs, "tw": t_wall_iso, "twMs": t_wall_ms, "ch": ch}
+                if okx_send_ts:
+                    send_ts = okx_send_ts.get(norm_a)
+                    if send_ts is not None:
+                        rec["sendTs"] = send_ts
+                        rec["sendToProxyMs"] = t_wall_ms - send_ts
+                self.addr_first[key] = rec
 
-    def snapshot(self):
+    def snapshot(self, include_summary=True, include_addrs=True):
         with self.lock:
-            return {
+            out = {
                 "enabled": self.enabled,
                 "since": self.since,
                 "frames": self.frames,
                 "bytes": self.bytes,
-                "channels": self.channels,
-                "addrFirst": self.addr_first,
+                "channels": {k: dict(v) for k, v in self.channels.items()},
             }
+            if include_addrs:
+                addr_copy = dict(self.addr_first)
+                out["addrFirst"] = addr_copy
+                deltas = None
+            else:
+                out["addrCount"] = len(self.addr_first)
+                addr_copy = None
+                deltas = (
+                    [v["sendToProxyMs"] for v in self.addr_first.values() if "sendToProxyMs" in v]
+                    if include_summary
+                    else None
+                )
+        if include_summary:
+            if deltas is None:
+                deltas = [v["sendToProxyMs"] for v in addr_copy.values() if "sendToProxyMs" in v]
+            out["okxSendToProxy"] = _nearest_rank_summary(deltas)
+        return out
 
 
 MARKET_TAP = _MarketTap()
@@ -8110,10 +8279,14 @@ class _ProcSampler:
 PROC_SAMPLER = _ProcSampler()
 
 
-def _market_tap_note(flow, content, t_obs):
+def _market_tap_note(flow, content, t_obs, t_wall_ms=None, t_wall_iso=None):
     host = flow.request.pretty_host
     if any(host == h or host.endswith("." + h) for h in _MARKET_TAP_HOSTS):
-        MARKET_TAP.note(host, content, t_obs)
+        if t_wall_ms is None:
+            t_wall_ms, t_wall_iso = _wall_ms_and_iso()
+        elif t_wall_iso is None:
+            t_wall_iso = _wall_iso_from_ms(t_wall_ms)
+        MARKET_TAP.note(host, content, t_obs, t_wall_ms, t_wall_iso)
 
 
 # ── 行情 WS 原样中继（2026-10-07 v10.6）──
@@ -8133,8 +8306,8 @@ _WS_RAW_RELAY = (
 )
 _WS_RAW_RELAY_KEY = "speedex_ws_raw_relay"
 _WS_SNIFF_KEY = "speedex_ws_sniff"
-# 只有这些频道名出现的消息才进 tap（Trenches 新币 / Meme Pump 新币）；其余行情消息只解压不解析
-_WS_SNIFF_NEEDLES = (b"trenches_delta", b"dex-market-memepump-new-token")
+# 只有这些频道名出现的消息才进 tap（Trenches 新币 trenches_delta / trs_delta、Meme Pump 新币）；其余行情消息只解压不解析
+_WS_SNIFF_NEEDLES = (b"trenches_delta", b"trs_delta", b"dex-market-memepump-new-token")
 _WS_SNIFF_MAX_BUF = 16 * 1024 * 1024
 # 101 升级后 mitmproxy 为 rawtcp 新建 TCPFlow（HTTPFlow.metadata 不随行）——response 按客户端连接 id
 # 登记嗅探器，tcp_start 领取挂到 TCPFlow.metadata；有界 FIFO 防未领取残留。
@@ -8179,10 +8352,12 @@ class _WsSniff:
         self.buf = bytearray()
         self.frag = None
 
-    def feed(self, data, t_obs):
-        """喂一段服务端→客户端明文字节；完整消息含发现频道名 → MARKET_TAP.note(host, 消息, t_obs)。"""
+    def feed(self, data, t_obs, t_wall_ms=None, t_wall_iso=None):
+        """喂一段服务端→客户端明文字节；完整消息含发现频道名 → MARKET_TAP.note(host, 消息, t_obs, t_wall_ms, t_wall_iso)。"""
         if self.dead or not data:
             return
+        if t_wall_ms is None:
+            t_wall_ms = int(time.time() * 1000)
         self.buf += data
         if len(self.buf) > _WS_SNIFF_MAX_BUF:
             return self._kill("buffer-overflow")
@@ -8243,7 +8418,9 @@ class _WsSniff:
             # 全消息字节查找（memchr 级，C 实现）——频道名不在头部的消息也不漏
             if any(nd in msg for nd in _WS_SNIFF_NEEDLES):
                 self.hits += 1
-                MARKET_TAP.note(self.host, msg, t_obs)
+                if t_wall_iso is None:
+                    t_wall_iso = _wall_iso_from_ms(t_wall_ms)
+                MARKET_TAP.note(self.host, msg, t_obs, t_wall_ms, t_wall_iso)
 
 
 def _ws_raw_relay_host(flow):
@@ -8473,7 +8650,8 @@ class SpeedexHkTiming:
             if bj0.get("clientOrderId"):
                 ev["clientOrderId"] = str(bj0["clientOrderId"])[:64]
         rid, leg = STORE.order_in_open_window(
-            window, platform, chain, ev, exec_sig=exec_sig[0] if exec_sig else None
+            window, platform, chain, ev, exec_sig=exec_sig[0] if exec_sig else None,
+            gmgn_mev=_gmgn_order_mev(path, body) if platform == "gmgn" else None,
         )
         if leg is None:
             return
@@ -8925,8 +9103,9 @@ class SpeedexHkTiming:
             msg = msgs[-1] if msgs else None
             if msg is None or getattr(msg, "from_client", True):
                 return
+            t_wall_ms = int(time.time() * 1000)
             m0, h0 = sn.msgs, sn.hits
-            sn.feed(msg.content, t_obs)
+            sn.feed(msg.content, t_obs, t_wall_ms)
             _WS_SNIFF_STATS[f"msgs.{sn.host}"] += sn.msgs - m0
             _WS_SNIFF_STATS[f"hits.{sn.host}"] += sn.hits - h0
             if sn.dead:
@@ -9601,11 +9780,9 @@ class _Ctrl(BaseHTTPRequestHandler):
                 return self._send(503, body)
             return self._send(200, body)
         if self.path in ("/market-tap", "/market-tap?light=1"):
-            # v10.7：附进程 CPU / 节点 steal（区间均值）；light=1 不带 addrFirst（高频负载轮询用）
-            snap = MARKET_TAP.snapshot()
-            if self.path.endswith("light=1"):
-                snap = {k: v for k, v in snap.items() if k != "addrFirst"}
-                snap["addrCount"] = len(MARKET_TAP.addr_first)
+            # v10.7/v10.48：附进程 CPU / 节点 steal（区间均值）；light=1 不带 addrFirst 与 okxSendToProxy（O(1) 负载轮询）
+            light = self.path.endswith("light=1")
+            snap = MARKET_TAP.snapshot(include_summary=not light, include_addrs=not light)
             snap["sniff"] = dict(_WS_SNIFF_STATS)
             return self._send(200, {"ok": True, "marketTap": snap, "proc": PROC_SAMPLER.sample()})
         if self.path == "/egress":
