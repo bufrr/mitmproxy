@@ -191,7 +191,8 @@ OKX Solana late same-signature sends merge into the formal leg (LA batch 1794929
 - **Fix**: when an OKX formal order leg binds a slot (receipt backfill, promotion, `bind_shared_sol_send`, reopen), send legs of
   the same run that arrived at or after it with an identical anchor `txHash` go through the existing dedup
   (`_dedup_order_identity_locked`: chain, all shared keys, veto gates) → `dup:true`, `mergedIntoFlowId` = formal; their
-  in-flight receipt pollers redirect to the formal leg. Since v10.53 earlier sends fold too, and the earliest owns the order.
+  in-flight receipt pollers redirect to the formal leg. Sends earlier than the formal still go only through
+  `bind_shared_sol_send` (earliest send keeps the anchor).
 - **Unchanged**: a send with no tx identity, a tx matching no bound leg, a formal that never binds, or a merge overturned by
   identity conflict / formal veto (`_multiOrderSuspect`, never re-merged) still poisons later legs (juk09/7ngeq boundary).
   Merged send legs keep their own `incomplete:"broadcast-identity-unconfirmed"` (same as existing merged fan-out sends).
@@ -805,15 +806,14 @@ copies were dropped and the leg started at OKX's own, later `batchBroadcast`: th
   swap, two swaps or doubled ids → not an order.
 - **Reply**: only the entry with the swap's id counts, in any order; a missing or doubled entry, or one object for the whole batch, is
   rejected.
-- **Start**: an order starts at the earliest request that carried its signed transaction. Once one copy is proven (its reply, its
-  receipt or OKX's own request with that hash), all copies are that order and the first one owns it (`_fold_sends_locked`, also for
-  single-object and Solana sends). A refusal, an error or no answer from a node never moves the start, and such a copy no longer
-  blocks later rounds. A send whose hash matches no proven order still does.
-- **Evidence**: a copy that becomes a duplicate hands over its success push, receipt poller and chain arrivals; of two receipt
-  observations the earlier is kept.
-- **Unchanged**: `allow_hosts`, units, `install.sh`, success rules, `schemaVersion`. On BSC such a sell now has
+- **Unanswered copies**: a slot transfer to an earlier request now also merges the copies sent after it
+  (`_merge_late_sends_locked`). On BSC one sell goes to four nodes; a copy without a reply stayed open and could block later rounds.
+- **Known limits**, if a node refuses the array (not seen yet): refused after OKX's own copy came in, the sell starts at OKX's
+  copy, as before this version. Refused before it, the receipt normally still makes the array the start; if the window closes
+  first, later rounds on that chain can be `broadcast-anchor-unconfirmed`.
+- **Unchanged**: single-object requests, `allow_hosts`, units, `install.sh`, success rules, `schemaVersion`. On BSC such a sell now has
   up to four more legs (`MAX_LEGS_PER_RUN` 400).
-- **Tests**: `test_rpc_batch_*`, `test_earlier_unanswered_broadcast_owns_the_start`, `test_first_receipt_observation_survives_the_transfer`.
+- **Tests**: `test_rpc_batch_*`.
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
