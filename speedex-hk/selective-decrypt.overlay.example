@@ -116,6 +116,11 @@
 # ^(?:nozomi\.temporal\.xyz|(?:edge|pit1|ewr1|ash1|lax1|fra2|ams1|lon1|tyo1|sgp1|pit|ewr|ash|lax|fra|ams|lon|tyo|sgp)\.nozomi\.temporal\.xyz)(:\d+)?$
 # 不得改成后缀通配；扩围前仍须实验验收证书/ALPN、提交兼容与单核资源水位。
 
+# 2026-12-25 OKX Solana JSON-RPC relay（v10.54；生产与本机 unit 均列精确主机）。
+# 仅 `POST /` 的 sendTransaction；与 Nozomi 同律：同 signature 的 OKX /multi/broadcast 到达才成为订单起点。query 与 body 永不保存。
+# [raw] 追加部分（与原 regex 作 OR，保留端口和边界锚）：
+# ^(?:jp|global)\.rpc\.tunneling\.trade(:\d+)?$
+
 # 2026-11-22 Axiom Solana（v10.33；生产与实验 unit 均列精确主机，Hellomoon 为 14 个精确区域名）。
 # api.axiom.trade：POST /wo/batched-send-tx-v4（text "0|0|<b64 6B>:<b64 signed tx>"）= send 锚之一。
 #   解密该主机即同时解密 Axiom 的登录/会话、报价、账户/持仓、钱包等全部 REST——请求可带 cookie/

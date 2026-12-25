@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.53"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.54"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7419,7 +7419,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.25-okx-rpc-batch-v10.53")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.25-okx-sol-relay-v10.54")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -8611,6 +8611,55 @@ class TestNozomiSolSend(unittest.TestCase):
         self.assertEqual(row["anchorRole"], "send")
         self.assertEqual(row["incomplete"], "broadcast-identity-unconfirmed")
         self.assertIsNone(row.get("authorizedRound"))
+
+    def _relay(self, body, params=None, host="global.rpc.tunneling.trade", **change):
+        f = FakeFlow(host, "/?api-key=synthetic-query-key", resp_body="any reply", req_body=json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": params or [body, {"encoding": "base64"}], **change}))
+        f.request.headers = {"origin": "https://web3.okx.com"}
+        return f
+
+    def test_relay_send_starts_the_order_once_okx_own_copy_arrives(self):
+        for answered in (True, False):
+            with self.subTest(answered=answered):
+                self.setUp()
+                body = self._wire_body(); tx = A._sol_wire_first_sig(body)
+                f = self._relay(body)
+                A.addons[0].request(f)
+                if answered:
+                    A.addons[0].response(f)
+                leg = f.metadata["speedex_leg"][0]
+                self.assertEqual((leg["anchorRole"], leg["slot"]), ("send", None), "the relay alone proves nothing")
+                self.clock += 119; self._platform_order(tx)
+                self.clock += 400; self._success(tx)
+                tl = A.STORE.timeline(self.run, full=True)
+                rows = [x for x in tl["legs"] if x["anchorRole"] == "order" and not x["dup"]]
+                self.assertEqual([(x["orderRequestSource"], x["tOrderOutMs"], x["hkL1aMs"], x["incomplete"]) for x in rows],
+                                 [("okx-solana-send", self.send_at, 519, None)])
+                self.assertEqual(tl["counts"]["attempted"], 1)
+                surfaces = json.dumps([A.STORE.events, tl, f.metadata], default=str)
+                self.assertNotIn(body, surfaces); self.assertNotIn("synthetic-query-key", surfaces)
+
+    def test_relay_reads_only_a_signed_send_from_okx(self):
+        import base64
+        body = self._wire_body(); tx = A._sol_wire_first_sig(body)
+        def sig(f, path="/", origin="https://web3.okx.com"):
+            meta = A._okx_rpc_request(f.request.pretty_host, path, "POST", {"origin": origin}, f.request.get_text())
+            return meta and meta["reqTxHash"]
+        self.assertEqual(sig(self._relay(body, host="jp.rpc.tunneling.trade")), tx)
+        self.assertEqual(sig(self._relay(None, params=[A._b58encode(base64.b64decode(body))])), tx, "base58 is the RPC default")
+        for f in (self._relay(body, method="simulateTransaction"), self._relay(body, params=["not a transaction", {"encoding": "base64"}]),
+                  self._relay(body, params=[7]), self._relay(body, host="us.rpc.tunneling.trade"),
+                  self._relay(body, host="jp.rpc.tunneling.trade.evil.invalid")):
+            self.assertIsNone(sig(f))
+        self.assertIsNone(sig(self._relay(body), path="/other"))
+        self.assertIsNone(sig(self._relay(body), origin="https://evil.invalid"))
+
+    def test_relay_hosts_are_in_the_unit_scope(self):
+        for unit in ("speedex-mitm.service", "speedex-mitm-local.service"):
+            scope = re.compile(TestCaptureScopeDigestV1044._unit_allow_hosts(unit))
+            for host in A.OKX_SOL_SEND_HOSTS | set(A.OKX_RPC_HOSTS):
+                self.assertTrue(scope.search(host + ":443"), (unit, host))
+            self.assertFalse(scope.search("us.rpc.tunneling.trade:443"))
 
     def test_query_headers_and_signed_body_never_reach_surfaces_or_logs(self):
         import contextlib
@@ -12087,7 +12136,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-okx-rpc-batch-v10.53")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-okx-sol-relay-v10.54")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12599,7 +12648,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-okx-rpc-batch-v10.53")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-okx-sol-relay-v10.54")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
