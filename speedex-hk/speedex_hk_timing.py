@@ -491,10 +491,8 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
 # v10.52 (2026-12-25): MAX_LEGS_PER_RUN 200 → 400. OKX sends one order over several transports and every copy is
 # a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. Anchors, timing and success unchanged.
-# v10.53 (2026-12-25): an OKX sell that signs approve + swap together is sent to the nodes (OKX_RPC_HOSTS) as one JSON-RPC
-# batch [approve, swap]. `_okx_rpc_request` took a single object only, so every such copy was dropped and the clock started at
-# OKX's later batchBroadcast. The batch now binds the swap (by signed calldata) and its reply entry is read by the swap's id.
-# A slot transfer to an earlier request also merges the unanswered copies sent after it (one BSC sell goes to four nodes).
+# v10.53 (2026-12-25): an OKX approve + swap sent to a node as one JSON-RPC batch binds its single non-approve transaction, and
+# its reply entry is matched by id. A slot transfer to an earlier request also merges the unanswered copies sent after it.
 ADDON_VERSION = "2026.12.25-okx-rpc-batch-v10.53"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
@@ -2434,7 +2432,7 @@ def _okx_rpc_request(host, path, method, headers, body):
     if batch:
         # approve + swap as one JSON-RPC batch: the order is its single non-approve send, by the signed calldata
         # (same rule as _okx_batch_broadcast_ids). Anything else in the batch → not an order.
-        if not 1 <= len(obj) <= 4:
+        if len(obj) > 4:
             return None
         swaps = []
         for call in obj:
