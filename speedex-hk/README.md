@@ -803,12 +803,17 @@ copies were dropped and the leg started at OKX's own, later `batchBroadcast`: th
 
 - **Request**: a batch of 1..4 `eth_sendRawTransaction` calls with exactly one non-approve transaction (by the signed calldata,
   the rule of `_okx_batch_broadcast_ids`) is an `okx-evm-send` anchor of that swap. Any other entry, an undecodable transaction, no
-  swap or two swaps → not an order.
+  swap, two swaps or doubled ids → not an order.
 - **Reply**: only the entry with the swap's id counts, in any order; a missing or doubled entry, or one object for the whole batch, is
   rejected.
-- **Unchanged**: single-object requests, `allow_hosts`, units, `install.sh`, success rules, `schemaVersion`. On BSC such a sell now has
+- **Refused copies** (every RPC reply with `_reject`, single-object sends included): the refusal proves nothing about this copy, so
+  it never starts the clock, also when a receipt settles before or after it. Once another copy of the same transaction owns the
+  order, the refused one is its duplicate and does not block later rounds. A refused send that matches no order still does.
+- **Unanswered copies**: when an earlier copy takes over an order, the copies sent after it with the same hash become its duplicates.
+- **Receipt**: on that takeover the earliest `tReceiptMs` of the two copies is kept.
+- **Unchanged**: `allow_hosts`, units, `install.sh`, success rules, `schemaVersion`. On BSC such a sell now has
   up to four more legs (`MAX_LEGS_PER_RUN` 400).
-- **Tests**: `test_rpc_batch_*`.
+- **Tests**: `test_rpc_batch_*`, `test_first_receipt_observation_survives_the_transfer`.
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 

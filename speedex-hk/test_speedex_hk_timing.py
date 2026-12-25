@@ -8068,6 +8068,90 @@ class TestExactBroadcastAnchors(unittest.TestCase):
         self.assertEqual([(x["orderRequestSource"], x["tOrderOutMs"], x["txHash"], x["hkL1aMs"]) for x in rows], [("okx-evm-send", t0, tx, 420)])
         self.assertNotIn(swap[4:40], json.dumps(tl), "signed raw never persisted")
 
+    def fanout(self, nonce=8, copies=4):
+        """`copies` direct batches 3 ms apart, then (not sent yet) OKX's own batchBroadcast of the same swap."""
+        raws = [self.signed_tx(self.APPROVE_DATA, nonce=nonce - 1), self.signed_tx(self.SWAP_DATA, nonce=nonce)]
+        return raws, A._evm_raw_tx_hash(raws[1]), [self.rpc_batch(raws, host="rpc.mainnet.arc.io") for _ in range(copies)], self.batch(raws)
+
+    def send(self, *flows, step=3):
+        for f in flows:
+            A.addons[0].request(f)
+            self.clock += step
+
+    def settle(self, flow):
+        A._settle_receipt(flow.metadata["speedex_leg"][0], {"chain": "arc", "status": 1, "blockHash": "0x1", "blockNumber": "0x2"})
+
+    def orders(self):
+        return [(x["orderRequestSource"], x["tOrderOutMs"], x["incomplete"]) for x in A.STORE.timeline(self.run, full=True)["legs"]
+                if x["anchorRole"] == "order" and not x["dup"]]
+
+    def refuse(self, flow):
+        flow.response = FakeResp(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batch"}}), 200)
+        A.addons[0].response(flow)
+
+    def test_rpc_batch_unanswered_copies_do_not_block_the_next_round(self):
+        for late_first in (False, True):
+            with self.subTest(late_first=late_first):
+                self.setUp()
+                _, _, direct, late = self.fanout()
+                t0 = self.clock
+                self.send(*([late] + direct if late_first else direct + [late]))
+                A.addons[0].response(late)
+                A.addons[0].response(direct[0])  # copies 2-4 are never answered
+                _, _, again, late2 = self.fanout(nonce=10, copies=1)
+                t1 = self.clock
+                self.send(*again, late2)
+                A.addons[0].response(again[0]); A.addons[0].response(late2)
+                self.assertEqual([x[1:] for x in self.orders()], [(t0, None), (t1, None)])
+
+    def test_rpc_batch_refused_copy_never_starts_the_clock(self):
+        # Whatever the order of the refusal, OKX's own copy and the receipt.
+        import itertools
+        for order in itertools.permutations(("refuse", "late", "receipt")):
+            with self.subTest(order=order):
+                self.setUp()
+                _, _, (direct,), late = self.fanout(copies=1)
+                self.send(direct)
+                for step in order:
+                    if step == "late":
+                        t_late = self.clock
+                        self.send(late); A.addons[0].response(late)
+                    elif step == "refuse":
+                        self.refuse(direct)
+                    else:
+                        self.settle(direct)
+                    self.clock += 50
+                got = self.orders()
+                self.assertEqual([(x[1], x[2]) for x in got], [(t_late, None)])
+                self.assertNotEqual(got[0][0], "okx-evm-send")
+
+    def test_rpc_batch_refused_first_copy_leaves_the_start_to_the_accepted_one(self):
+        _, _, direct, late = self.fanout(copies=2)
+        self.send(direct[0]); t1 = self.clock
+        self.send(direct[1], late)
+        self.refuse(direct[0]); A.addons[0].response(direct[1]); A.addons[0].response(late)
+        self.assertEqual(self.orders(), [("okx-evm-send", t1, None)])
+
+    def test_rpc_batch_already_known_confirms_the_copy(self):
+        raws, _, _, late = self.fanout(copies=0)
+        direct = self.rpc_batch(raws, host="rpc.mainnet.arc.io",
+            results=[{"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "already known"}}])
+        t0 = self.clock
+        self.send(direct, late)
+        A.addons[0].response(late); A.addons[0].response(direct)
+        self.assertEqual(self.orders(), [("okx-evm-send", t0, None)])
+
+    def test_first_receipt_observation_survives_the_transfer(self):
+        _, _, (direct,), late = self.fanout(copies=1)
+        t0 = self.clock
+        self.send(direct, late); A.addons[0].response(late)
+        self.clock += 100; seen = self.clock
+        self.settle(late)
+        self.clock += 200
+        self.settle(direct)  # never answered; its own poller sees the same receipt later
+        self.assertEqual(self.orders(), [("okx-evm-send", t0, None)])
+        self.assertEqual(direct.metadata["speedex_leg"][0]["tReceiptMs"], seen)
+
     def test_rpc_batch_fail_closed(self):
         approve, swap, swap2 = (self.signed_tx(self.APPROVE_DATA), self.signed_tx(self.SWAP_DATA, nonce=8),
                                 self.signed_tx(self.SWAP_DATA, nonce=9))
@@ -8078,7 +8162,7 @@ class TestExactBroadcastAnchors(unittest.TestCase):
                          {"chain": "robinhood", "source": "okx-evm-send", "id": "b", "batch": True, "reqTxHash": A._evm_raw_tx_hash(swap)})
         self.assertIsNone(meta([approve]), "no swap")
         self.assertIsNone(meta([swap, swap2]), "two swaps")
-        self.assertEqual(meta([approve, swap], ids=[1, 1])["reqTxHash"], A._evm_raw_tx_hash(swap), "the signed bytes name the order, not the id")
+        self.assertIsNone(meta([approve, swap], ids=[1, 1]), "a reply could not be told apart")
         self.assertIsNone(meta([approve, "0x02" + "ff" * 40]), "undecodable signed tx")
         self.assertIsNone(meta([approve, swap], lambda b: b + [{"jsonrpc": "2.0", "id": 3, "method": "eth_call", "params": []}]), "another call")
         self.assertIsNone(meta([approve, swap], lambda b: []), "empty")

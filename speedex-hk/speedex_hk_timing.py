@@ -494,6 +494,7 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # v10.53 (2026-12-25): an OKX sell that signs approve + swap together is sent to the nodes (OKX_RPC_HOSTS) as one JSON-RPC
 # batch [approve, swap]. `_okx_rpc_request` took a single object only, so every such copy was dropped and the clock started at
 # OKX's later batchBroadcast. The batch now binds the swap (by signed calldata) and its reply entry is read by the swap's id.
+# A refused copy never starts the clock (_rpcRejected); a takeover folds the later copies and keeps the first receipt.
 ADDON_VERSION = "2026.12.25-okx-rpc-batch-v10.53"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
@@ -2443,7 +2444,8 @@ def _okx_rpc_request(host, path, method, headers, body):
                 return None
             if tx["selector"] != _ERC20_APPROVE_SELECTOR:
                 swaps.append((raw_tx, call))
-        if len(swaps) != 1:
+        # Doubled ids: a reply could not be told apart from the approve's.
+        if len(swaps) != 1 or len({(type(call["id"]), call["id"]) for call in obj}) != len(obj):
             return None
         raw_tx, obj = swaps[0]
     else:
@@ -4904,7 +4906,8 @@ class Store:
             and formal.get("anchorRole") == "order"
             and isinstance(leg.get("tOrderOutMs"), (int, float))
             and isinstance(formal.get("tOrderOutMs"), (int, float))
-            and leg["tOrderOutMs"] < formal["tOrderOutMs"]
+            and not leg.get("_rpcRejected")
+            and (leg["tOrderOutMs"] < formal["tOrderOutMs"] or formal.get("_rpcRejected"))
         ):
             # 请求无身份、身份由响应揭示时，后请求可能先响应先成 formal；
             # 最早请求的身份揭示后 formal 资格归最早请求（成功时刻按最早请求）
@@ -4928,8 +4931,9 @@ class Store:
     def _merge_late_sends_locked(self, formal):
         """(lock held) v10.31: a formal OKX leg that binds its slot late (pendingBind ->
         receipt backfill) absorbs same-run send legs that arrived after it with an
-        identical txHash; their request-time dedup ran while it had no slot. Earlier
-        sends stay with bind_shared_sol_send (earliest send keeps the anchor);
+        identical txHash; their request-time dedup ran while it had no slot. An earlier
+        send may still prove the start itself, so it stays pending, unless its node
+        refused it (_rpcRejected): then it is only another copy of this order.
         reopened (_multiOrderSuspect) legs are never re-merged."""
         if (
             formal.get("platform") != "okx"
@@ -4956,7 +4960,7 @@ class Store:
                 or other.get("_anchorVeto")
                 or other.get("_multiOrderSuspect")
                 or not isinstance(other.get("tOrderOutMs"), (int, float))
-                or other["tOrderOutMs"] < t0
+                or (other["tOrderOutMs"] < t0 and not other.get("_rpcRejected"))
                 or not other_tx
                 or _ident_norm("txHash", other_tx) != _ident_norm("txHash", tx)
             ):
@@ -5057,14 +5061,18 @@ class Store:
             "wsSha",
             "successEvidence",
             "successAnchorKeys",
-            "tReceiptMs",
-            "receipt",
             "txHash",
         ):
             if leg.get(k) is None and formal.get(k) is not None:
                 leg[k] = formal[k]
             if k != "txHash":
                 formal[k] = None
+        # Both copies poll the same receipt: keep the first observation, whichever leg made it.
+        if formal.get("tReceiptMs") is not None and (
+            leg.get("tReceiptMs") is None or formal["tReceiptMs"] < leg["tReceiptMs"]
+        ):
+            leg["tReceiptMs"], leg["receipt"] = formal["tReceiptMs"], formal.get("receipt")
+        formal["tReceiptMs"] = formal["receipt"] = None
         # Chain-channel diagnostics share the same request anchor. An alias was
         # excluded from collection, so retain each channel's first observation
         # when that earlier request becomes formal after receipt backfill.
@@ -5080,6 +5088,7 @@ class Store:
             leg["receiptPolling"] = True
             formal["receiptPolling"] = False
         self._merge_anchor_locked(leg, formal.get("_anchor") or {}, source_leg=formal)
+        self._merge_late_sends_locked(leg)  # the fanout copies between the two requests
 
     def _mark_dup_of_locked(self, leg, formal):
         """dup 腿登记归并目标 formal（已绑槽腿）并把 dup 腿已建立的独立锚
@@ -5124,7 +5133,19 @@ class Store:
         with self.lock:
             if leg.get("windowClosed"):
                 return
-            self._dedup_order_identity_locked(leg, allow_transfer=True)
+            if not self._dedup_order_identity_locked(leg, allow_transfer=True):
+                self._merge_late_sends_locked(leg)
+
+    def reject_broadcast(self, leg):
+        """The node refused this request: it proves nothing, so it never starts the clock.
+        If a receipt had already made it the formal order, the earliest other copy takes over."""
+        with self.lock:
+            if leg.get("windowClosed"):
+                return
+            leg["_rpcRejected"] = True
+            copies = [x for x in self.legs.get(leg.get("runId"), []) if x.get("_dupOf") is leg]
+            for copy in sorted(copies, key=lambda x: x["tOrderOutMs"]):
+                self._dedup_order_identity_locked(copy, allow_transfer=True)
 
     def bind_shared_sol_send(self, leg):
         """Bind an OKX platform order to the earliest exact shared-transport send.
@@ -5185,7 +5206,6 @@ class Store:
             for other in candidates:
                 if other is not target:
                     self._dedup_order_identity_locked(other, allow_transfer=True)
-            self._merge_late_sends_locked(target)
             return True
 
     def confirm_broadcast_identity(self, leg):
@@ -5196,6 +5216,8 @@ class Store:
         with self.lock:
             if leg.get("windowClosed") or leg.get("_anchorVeto") or not (leg.get("_anchor") or {}).get("txHash"):
                 return
+            if leg.get("_rpcRejected"):
+                return  # the receipt proves the transaction, not this refused copy of it
             # Shared Nozomi transport cannot self-prove OKX platform ownership.
             # Only same-signature /multi/broadcast dedup may transfer a formal slot.
             if leg.get("_platformOrderRequired") and leg.get("anchorRole") == "send":
@@ -9128,8 +9150,11 @@ class SpeedexHkTiming:
         # 晋升门（2026-09-19 v8）：响应 _reject（非 200/超尺寸/非 JSON-RPC/id 不配）
         # 不晋升——传输/流完整性失败时请求侧推导身份不能单独证明受理；JSON-RPC
         # error（already known/nonce too low 等，id 匹配）= 端点已处理，晋升照常。
-        if flow.metadata.get("speedex_rpc") and not ids.get("_reject"):
-            STORE.confirm_broadcast_identity(leg)
+        if flow.metadata.get("speedex_rpc"):
+            if ids.get("_reject"):
+                STORE.reject_broadcast(leg)
+            else:
+                STORE.confirm_broadcast_identity(leg)
         STORE.dedup_order_identity(leg)
         STORE.bind_shared_sol_send(leg)
         # 闩锁启动 poller——每腿至多一个，轮询腿锁定 hash
