@@ -131,7 +131,7 @@ attempted、不占新槽、不计 unbound。去重时机：建腿前（binance �
 - **formal 资格归最早请求（RHF-10①）**：请求无身份、身份由响应揭示时，后请求可能
   先响应先成 formal；最早请求的响应揭示同身份后（仅响应路径、两腿均 order 角色），
   formal 资格移交最早请求——授权槽、已落地的成功/receipt 证据与在飞 poller 闩锁
-  随槽位移交（闩锁**移交而非复制**，旧腿闩锁释放——否则其永挂；
+  随槽位移交（闩锁**移交而非复制**，旧腿闩锁释放——否则其永挂致 R25 pin 死；
   `_settle_receipt`/`_settle_incomplete` 均经 dup→formal 链重定向，receipt 与失败
   原因同成功一样永不留在 dup 腿），后请求腿改判 dup（`mergedIntoFlowId` 指向
   最早腿）。成功时刻不变、**起点按最早请求**（平台重发含在 L1a′ 内，§4 r8 与
@@ -354,7 +354,7 @@ diag.orderReqUnbound）；实证链无对应 manifest 槽/容量已满 → unbou
   开窗中不补。锚层缺失原因另见 `evidence.anchor`（`keys=[]` 无独立锚；`conflicts` /
   `ambiguous`）与 `timeline.diag`（§4 r8）。
 - **gone（run 级，两态区分）**：Store 有界 retention（R25——完成的 run 只保留最近
-  50 个，gone 墓碑 200 条；仅开窗中的 run pin 住不回收，v10.52）→
+  50 个，gone 墓碑 200 条；开窗中的 run 与有活动 poller 的腿 pin 住不回收）→
   `{"gone": true, "legs": []}`；**热重载接管前旧实例的 run**（R18——Store 不随重载
   交接）→ `{"gone": true, "droppedInReload": true, "detail": …, "legs": []}`。
   两者都区别于「从未见过的 run」（空 timeline：`legs:[]` 无 gone）。
