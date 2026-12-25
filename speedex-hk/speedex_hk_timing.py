@@ -493,8 +493,7 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. Anchors, timing and success unchanged.
 # v10.53 (2026-12-25): an OKX approve + swap sent to a node as one JSON-RPC batch binds its single non-approve transaction, and
 # its reply entry is matched by id. A slot transfer to an earlier request also merges the unanswered copies sent after it.
-# v10.54 (2026-12-25): OKX Solana sends to the relay `jp|global.rpc.tunneling.trade` (JSON-RPC sendTransaction), bound like
-# Nozomi: only OKX's own /multi/broadcast of the same signature makes one an order start. Needs the two hosts in allow_hosts.
+# v10.54 (2026-12-25): OKX Solana sends to the JSON-RPC relay (OKX_SOL_RELAY_HOSTS, new in allow_hosts) use Nozomi's binding.
 ADDON_VERSION = "2026.12.25-okx-sol-relay-v10.54"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
@@ -2269,7 +2268,6 @@ NOZOMI_SOL_SEND_HOSTS = (
     | {f"{region}.nozomi.temporal.xyz" for region in
        ("pit", "ewr", "ash", "lax", "fra", "ams", "lon", "tyo", "sgp")}
 )
-# JSON-RPC relay the OKX page sends most Solana orders to first (observed hosts only).
 OKX_SOL_RELAY_HOSTS = {"jp.rpc.tunneling.trade", "global.rpc.tunneling.trade"}
 OKX_SOL_SEND_HOSTS = BLOCKRAZOR_SOL_SEND_HOSTS | NOZOMI_SOL_SEND_HOSTS | OKX_SOL_RELAY_HOSTS
 
@@ -2413,7 +2411,7 @@ def _sol_rpc_send_sig(call):
     if not isinstance(params, list) or not params:
         return None
     config = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
-    return _sol_encoded_first_sig(params[0], config.get("encoding", "base58"))
+    return _transaction_id_value(_sol_encoded_first_sig(params[0], config.get("encoding", "base58")))
 
 
 def _okx_rpc_request(host, path, method, headers, body):
@@ -2441,9 +2439,9 @@ def _okx_rpc_request(host, path, method, headers, body):
             return out
         return None
     if host in OKX_SOL_RELAY_HOSTS and path == "/":
-        # Same binding as Nozomi: OKX's own broadcast of this signature proves the order, so the relay's reply is never read.
+        # Same binding as Nozomi: OKX's own broadcast of this signature proves the order; the reply is ignored for binding.
         sig = _sol_rpc_send_sig(_j(body))
-        return sig and {"chain": "solana", "source": "okx-solana-send", "id": None, "platformOrderRequired": True,
+        return sig and {"chain": "solana", "source": "okx-solana-send", "platformOrderRequired": True,
                         "responseKind": "http-2xx", "reqTxHash": sig}
     if host not in OKX_RPC_HOSTS or path != "/":
         return None

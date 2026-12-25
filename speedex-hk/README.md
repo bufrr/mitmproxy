@@ -818,9 +818,12 @@ OKX's page sends most Solana orders to a JSON-RPC relay first (`sendTransaction`
 to its own `/multi/broadcast` after that. The order starts at the relay send.
 
 - **Request**: exact host, POST, OKX page Origin, and a signed transaction whose first signature can be read (base64 or base58).
-  The URL query, the signed body and the reply are never stored.
+  The URL query, the signed body and the reply text are never stored.
 - **Binding**: the same as Nozomi (`platformOrderRequired`). The relay proves nothing by itself: OKX's own broadcast of the same
-  signature makes the relay send the start, answered or not. Without that broadcast it stays `broadcast-identity-unconfirmed`.
+  signature makes the relay send the start, answered or not. The reply is ignored for binding.
+- **Known limits**, shared with Nozomi: without OKX's broadcast the relay send stays `broadcast-identity-unconfirmed`, and later OKX
+  Solana rounds of that batch are `broadcast-anchor-unconfirmed`. If BlockRazor proves the same transaction before OKX's broadcast
+  arrives, the relay send is not merged. In 60 batches none of 153 relay buys did either.
 - **`allow_hosts`**: the two hosts are added to the production and local units (still byte-equal), so `allowHostsSha256` changes and
   the unit must be installed with the addon. Any other `*.rpc.tunneling.trade` host passes through untouched.
 - **Tests**: `test_relay_*`.

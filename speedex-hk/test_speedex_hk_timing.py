@@ -8612,11 +8612,9 @@ class TestNozomiSolSend(unittest.TestCase):
         self.assertEqual(row["incomplete"], "broadcast-identity-unconfirmed")
         self.assertIsNone(row.get("authorizedRound"))
 
-    def _relay(self, body, params=None, host="global.rpc.tunneling.trade", **change):
-        f = FakeFlow(host, "/?api-key=synthetic-query-key", resp_body="any reply", req_body=json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": params or [body, {"encoding": "base64"}], **change}))
-        f.request.headers = {"origin": "https://web3.okx.com"}
-        return f
+    def _relay(self, body, host="global.rpc.tunneling.trade", **change):
+        return FakeFlow(host, "/?api-key=synthetic-query-key", resp_body="any reply", headers={"origin": "https://web3.okx.com"},
+            req_body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": [body, {"encoding": "base64"}], **change}))
 
     def test_relay_send_starts_the_order_once_okx_own_copy_arrives(self):
         for answered in (True, False):
@@ -8636,7 +8634,7 @@ class TestNozomiSolSend(unittest.TestCase):
                 self.assertEqual([(x["orderRequestSource"], x["tOrderOutMs"], x["hkL1aMs"], x["incomplete"]) for x in rows],
                                  [("okx-solana-send", self.send_at, 519, None)])
                 self.assertEqual(tl["counts"]["attempted"], 1)
-                surfaces = json.dumps([A.STORE.events, tl, f.metadata], default=str)
+                surfaces = json.dumps([A.STORE.events, tl, f.metadata])
                 self.assertNotIn(body, surfaces); self.assertNotIn("synthetic-query-key", surfaces)
 
     def test_relay_reads_only_a_signed_send_from_okx(self):
@@ -8648,7 +8646,7 @@ class TestNozomiSolSend(unittest.TestCase):
         self.assertEqual(sig(self._relay(body, host="jp.rpc.tunneling.trade")), tx)
         self.assertEqual(sig(self._relay(None, params=[A._b58encode(base64.b64decode(body))])), tx, "base58 is the RPC default")
         for f in (self._relay(body, method="simulateTransaction"), self._relay(body, params=["not a transaction", {"encoding": "base64"}]),
-                  self._relay(body, params=[7]), self._relay(body, host="us.rpc.tunneling.trade"),
+                  self._relay(body, params=[7]), self._relay(base64.b64encode(bytes([1]) + bytes(96)).decode()), self._relay(body, host="us.rpc.tunneling.trade"),
                   self._relay(body, host="jp.rpc.tunneling.trade.evil.invalid")):
             self.assertIsNone(sig(f))
         self.assertIsNone(sig(self._relay(body), path="/other"))
@@ -8659,7 +8657,8 @@ class TestNozomiSolSend(unittest.TestCase):
             scope = re.compile(TestCaptureScopeDigestV1044._unit_allow_hosts(unit))
             for host in A.OKX_SOL_SEND_HOSTS | set(A.OKX_RPC_HOSTS):
                 self.assertTrue(scope.search(host + ":443"), (unit, host))
-            self.assertFalse(scope.search("us.rpc.tunneling.trade:443"))
+            for host in ("us.rpc.tunneling.trade", "sub.global.rpc.tunneling.trade", "jp.rpc.tunneling.trade.evil.invalid"):
+                self.assertFalse(scope.search(host + ":443"), (unit, host))
 
     def test_query_headers_and_signed_body_never_reach_surfaces_or_logs(self):
         import contextlib
