@@ -8039,6 +8039,61 @@ class TestExactBroadcastAnchors(unittest.TestCase):
         self.assertEqual(row["hkL1aMs"], 240)
         self.assertNotIn(swap[4:40], json.dumps(tl), "signed raw never persisted")
 
+    def rpc_batch(self, raws, host="rpc.mainnet.chain.robinhood.com", ids=None, results=None):
+        ids = ids or list(range(1, len(raws) + 1))
+        f = FakeFlow(host, "/", req_body=json.dumps([{"jsonrpc": "2.0", "id": i, "method": "eth_sendRawTransaction", "params": [r]}
+                                                     for i, r in zip(ids, raws)]),
+            resp_body=json.dumps(results if results is not None else
+                                 [{"jsonrpc": "2.0", "id": i, "result": A._evm_raw_tx_hash(r)} for i, r in zip(ids, raws)][::-1]))
+        f.request.headers = {"origin": "https://web3.okx.com"}
+        f.response.status_code = 200
+        return f
+
+    def test_rpc_batch_is_the_first_copy_of_an_approve_and_swap(self):
+        """approve+swap sent to a node as one JSON-RPC batch: the clock starts there, not at OKX's later batchBroadcast."""
+        approve, swap = self.signed_tx(self.APPROVE_DATA, nonce=7), self.signed_tx(self.SWAP_DATA, nonce=8)
+        tx, t0 = A._evm_raw_tx_hash(swap), self.clock
+        direct = self.rpc_batch([approve, swap], host="rpc.mainnet.arc.io")  # the chain of the batchBroadcast fixture
+        A.addons[0].request(direct)
+        self.clock += 180
+        late = self.batch([approve, swap])
+        A.addons[0].request(late)
+        self.clock += 40
+        A.addons[0].response(direct); A.addons[0].response(late)
+        self.clock += 200
+        A.addons[0].websocket_message(ws_frame("wsdexpri.okx.com", json.dumps({"arg": {"channel": "dex-swap-order-info"},
+            "data": {"dexData": {"status": "1", "orderId": "order-1", "transactionHash": tx}}})))
+        tl = A.STORE.timeline(self.run, full=True)
+        rows = [x for x in tl["legs"] if x["anchorRole"] == "order" and not x["dup"]]
+        self.assertEqual([(x["orderRequestSource"], x["tOrderOutMs"], x["txHash"], x["hkL1aMs"]) for x in rows], [("okx-evm-send", t0, tx, 420)])
+        self.assertNotIn(swap[4:40], json.dumps(tl), "signed raw never persisted")
+
+    def test_rpc_batch_fail_closed(self):
+        approve, swap, swap2 = (self.signed_tx(self.APPROVE_DATA), self.signed_tx(self.SWAP_DATA, nonce=8),
+                                self.signed_tx(self.SWAP_DATA, nonce=9))
+        def meta(raws, change=lambda b: b, **kw):
+            f = self.rpc_batch(raws, **kw)
+            return A._okx_rpc_request(f.request.pretty_host, "/", "POST", f.request.headers, json.dumps(change(json.loads(f.request.get_text()))))
+        self.assertEqual(meta([approve, swap], ids=["a", "b"]),
+                         {"chain": "robinhood", "source": "okx-evm-send", "id": "b", "reqTxHash": A._evm_raw_tx_hash(swap)})
+        self.assertIsNone(meta([approve]), "no swap")
+        self.assertIsNone(meta([swap, swap2]), "two swaps")
+        self.assertIsNone(meta([approve, swap], ids=[1, 1]), "ids do not tell the replies apart")
+        self.assertIsNone(meta([approve, "0x02" + "ff" * 40]), "undecodable signed tx")
+        self.assertIsNone(meta([approve, swap], lambda b: b + [{"jsonrpc": "2.0", "id": 3, "method": "eth_call", "params": []}]), "another call")
+        self.assertIsNone(meta([approve, swap], lambda b: []), "empty")
+        self.assertIsNone(meta([approve] * 4 + [swap]), "over four calls")
+
+    def test_rpc_batch_reply_is_read_by_the_swap_id_only(self):
+        approve, swap = self.signed_tx(self.APPROVE_DATA, nonce=7), self.signed_tx(self.SWAP_DATA, nonce=8)
+        def reply(results):
+            f = self.rpc_batch([approve, swap], results=results)
+            return A._okx_rpc_response(A._okx_rpc_request(f.request.pretty_host, "/", "POST", f.request.headers, f.request.get_text()), f.response)
+        self.assertEqual(reply(None), {"txHash": A._evm_raw_tx_hash(swap)}, "not the approve's hash, whatever the order")
+        self.assertEqual(reply([{"jsonrpc": "2.0", "id": 1, "result": "0x" + "9" * 64}]), {"_reject": "id-mismatch"})
+        self.assertEqual(reply([]), {"_reject": "id-mismatch"})
+        self.assertEqual(reply([{"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "already known"}}]), {})
+
     def test_delayed_raw_ack_rehomes_success_and_original_head(self):
         early = self.raw(); t0 = self.clock
         A.addons[0].request(early)

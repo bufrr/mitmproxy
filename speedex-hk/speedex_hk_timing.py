@@ -2387,6 +2387,18 @@ def _okx_broadcast_request_ids(body):
     return out
 
 
+def _okx_rpc_send(call):
+    """The signed raw tx of one JSON-RPC 2.0 eth_sendRawTransaction call with a usable id, or None."""
+    if not isinstance(call, dict) or call.get("jsonrpc") != "2.0" or call.get("method") != "eth_sendRawTransaction":
+        return None
+    rid, params = call.get("id"), call.get("params")
+    if isinstance(rid, bool) or not isinstance(rid, (str, int)) or len(str(rid)) > 128:
+        return None
+    if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], str):
+        return None
+    return params[0] if re.fullmatch(r"0x(?:[0-9a-fA-F]{2}){16,131000}", params[0]) else None
+
+
 def _okx_rpc_request(host, path, method, headers, body):
     """Request classification only. Response on this exact flow supplies tx identity.
     Origin is a product-path filter, never an identity/security credential. Body/query
@@ -2414,17 +2426,25 @@ def _okx_rpc_request(host, path, method, headers, body):
     if host not in OKX_RPC_HOSTS or path != "/":
         return None
     obj = _j(body)
-    if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or obj.get("method") != "eth_sendRawTransaction":
-        return None
-    rid, params = obj.get("id"), obj.get("params")
-    if isinstance(rid, bool) or not isinstance(rid, (str, int)) or len(str(rid)) > 128:
-        return None
-    if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], str):
-        return None
-    if not re.fullmatch(r"0x(?:[0-9a-fA-F]{2}){16,131000}", params[0]):
-        return None
-    out = {"chain": OKX_RPC_HOSTS[host], "source": "okx-evm-send", "id": rid}
-    txh = _evm_raw_tx_hash(params[0])
+    if isinstance(obj, list):
+        # approve + swap as one JSON-RPC batch: the order is its single non-approve send, by the signed calldata
+        # (same rule as _okx_batch_broadcast_ids). Anything else in the batch → not an order.
+        if not 1 <= len(obj) <= 4:
+            return None
+        sends = [(_okx_rpc_send(call), call) for call in obj]
+        if any(raw_tx is None for raw_tx, _ in sends) or len({str(call["id"]) for _, call in sends}) != len(sends):
+            return None
+        calls = [(_evm_signed_tx_call(raw_tx), raw_tx, call) for raw_tx, call in sends]
+        swaps = [(raw_tx, call) for tx, raw_tx, call in calls if tx and tx["selector"] != _ERC20_APPROVE_SELECTOR]
+        if any(tx is None for tx, _, _ in calls) or len(swaps) != 1:
+            return None
+        raw_tx, obj = swaps[0]
+    else:
+        raw_tx = _okx_rpc_send(obj)
+        if raw_tx is None:
+            return None
+    out = {"chain": OKX_RPC_HOSTS[host], "source": "okx-evm-send", "id": obj["id"]}
+    txh = _evm_raw_tx_hash(raw_tx)
     if txh:
         out["reqTxHash"] = txh
     return out
@@ -2451,6 +2471,11 @@ def _okx_rpc_response(meta, response):
         tx = _transaction_id_value(body.strip())
         return {"txHash": tx} if tx and not tx.startswith("0x") else {}
     obj = _j(body)
+    if isinstance(obj, list):  # the reply to a batch: only the entry that answers the order's own call
+        own = [x for x in obj if isinstance(x, dict) and type(x.get("id")) is type(meta["id"]) and x.get("id") == meta["id"]]
+        if len(own) != 1:
+            return {"_reject": "id-mismatch"}
+        obj = own[0]
     if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0":
         return {"_reject": "not-jsonrpc"}
     if obj.get("error") is not None:
