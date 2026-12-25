@@ -491,8 +491,8 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
 # v10.52 (2026-12-25): MAX_LEGS_PER_RUN 200 → 400. OKX sends one order over several transports and every copy is
 # a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. A receipt poller now stops when its leg's
-# window closes (its result was already discarded) and releases the latch of every leg it answers for, so a closed run
-# is never pinned after a formal transfer. Anchors, timing and success unchanged.
+# window closes (its result was already discarded), and only an open window pins a run against pruning: a latch left on
+# a closed run (formal transfer, reopened copy) kept it forever. Anchors, timing and success unchanged.
 ADDON_VERSION = "2026.12.25-leg-cap-400-v10.52"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
@@ -531,7 +531,7 @@ def _rtt_ping_response():
 INSTANCE_ID = f"{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 # Store 有界 retention——每 run 完成后只保留最近 N 个 run 的 marks/legs/events；
-# 已回收 run 的 timeline 返回明确 gone 标记；活动 poller 腿 pin 住不回收
+# 已回收 run 的 timeline 返回明确 gone 标记；开窗 run pin 住不回收
 RETENTION_RUNS = 50
 GONE_IDS_MAX = 200
 
@@ -4532,7 +4532,7 @@ class Store:
     incomplete/成功状态不动。建腿原子化：order_in_open_window 把
     rid 选取+开窗复验+事件/腿写入放进同一 lock 临界区——关窗后到达的下单请求
     一律拒绝（diag['orderReqNoWindow'] 计数）。内存有界：完成的 run 超
-    RETENTION_RUNS 即回收（timeline 标 gone），活动 poller 腿 pin 住不回收。
+    RETENTION_RUNS 即回收（timeline 标 gone），开窗 run pin 住不回收。
     单 run 腿/事件预算（MAX_LEGS_PER_RUN/MAX_EVENTS_PER_RUN），超限截断
     并计 overflow。明细 manifest 的授权槽绑定（_bind_slot_locked）——
     order 腿建腿绑槽、preview/sign 腿晋升时补绑；无槽可绑标 unbound
@@ -4595,7 +4595,7 @@ class Store:
     def _freeze_run_locked(self, run_id):
         """关窗即冻结——腿标 windowClosed（后续帧不更新、receipt 回写丢弃），
         撤销活动腿映射。incomplete/成功状态保留不动（缺失状态由 timeline 输出层
-        对冻结腿补写，见 timeline()——不改内部态，活动 poller pin 语义不受影响）。
+        对冻结腿补写，见 timeline()——不改内部态）。
         freeze 时仍未实证链的 pendingBind 腿
         转 unbound 落定（计 diag.orderReqUnbound——执行观察始终绑不上授权槽，
         不猜链）。关窗即弃本 run 的早到 WS 缓冲——缓冲单元始终
@@ -4624,16 +4624,10 @@ class Store:
                 self.fomo_swaps.pop(key, None)
 
     def _run_pinned_locked(self, run_id):
-        """pin：开窗中的 run、或有活动 poller（未 settle 未 incomplete）的腿。"""
+        """pin：仅开窗中的 run。v10.52：关窗 run 不因腿闩锁 pin——冻结腿不再收任何回写，在飞 poller
+        只持腿引用（不查 Store 映射），回收后照常自行停止。"""
         m = self.marks.get(run_id)
-        if m and m["closed"] is None:
-            return True
-        return any(
-            leg.get("receiptPolling")
-            and leg.get("tReceiptMs") is None
-            and not leg.get("incomplete")
-            for leg in self.legs.get(run_id, [])
-        )
+        return bool(m and m["closed"] is None)
 
     def _prune_locked(self):
         """有界 retention——完成的 run 只留最近 RETENTION_RUNS 个，其余回收
@@ -5042,7 +5036,7 @@ class Store:
         if formal.get("receiptPolling"):
             # 闩锁移交（不是复制）——在飞 poller 回写经 _settle_receipt/_settle_incomplete
             # 的 dup→formal 重定向落本腿；旧 formal 闩锁必须释放，否则其永挂
-            # （无 receipt/无 incomplete）→ run 被 retention pin 死永不回收
+            # （无 receipt/无 incomplete）
             leg["receiptPolling"] = True
             formal["receiptPolling"] = False
         self._merge_anchor_locked(leg, formal.get("_anchor") or {}, source_leg=formal)
@@ -7761,9 +7755,6 @@ def _poll_receipt(run_id, leg_ref, chain, tx_hash, jsonrpc=None):
     state = {c: {"rpcs": _receipt_rpcs(CHAINS[c]), "idx": 0, "misses": 0} for c in candidates}
     errors, consecutive_errors, last_error = 0, 0, None
     while True:
-        if leg_ref.get("windowClosed"):
-            _settle_incomplete(leg_ref, "window closed")  # a frozen leg takes no receipt: releases the latch only
-            return
         # v10.41: a same-nonce replacement bound to this leg (Store.bind_axiom_evm_replacement) switches the poll
         # to the replacement hash, deadline ≥ bind + AXIOM_EVM_REPLACEMENT_RECEIPT_EXTEND_S; identity checks
         # below then pin that hash. No switch → unchanged behaviour.
@@ -7777,6 +7768,9 @@ def _poll_receipt(run_id, leg_ref, chain, tx_hash, jsonrpc=None):
             tx_hash, deadline = sw["txHash"], max(deadline, sw["deadline"])
         round_error = False
         for cand in candidates:
+            if leg_ref.get("windowClosed"):
+                _settle_incomplete(leg_ref, "window closed")  # a frozen leg takes no receipt: releases the latch only
+                return
             spec = CHAINS[cand]
             st = state[cand]
             url = st["rpcs"][st["idx"] % len(st["rpcs"])]
@@ -7948,21 +7942,11 @@ def _axiom_evm_replacement_resolve(store, rid, key, wallet, rpc):
         _axiom_evm_spawn(_poll_receipt, leg.get("runId"), leg, leg.get("chain"), h, rpc)
 
 
-def _release_receipt_latch_locked(leg_ref):
-    """(STORE.lock held) Release the latch of the poller's leg and of the formal leg it was transferred to."""
-    leg, hops = leg_ref, 0
-    leg["receiptPolling"] = False
-    while leg.get("dup") and isinstance(leg.get("_dupOf"), dict) and hops < 8:
-        leg = leg["_dupOf"]
-        leg["receiptPolling"] = False
-        hops += 1
-
-
 def _settle_receipt(leg_ref, receipt):
     promote = None
     with STORE.lock:
         if leg_ref.get("windowClosed") or leg_ref.get("_anchorVeto"):
-            _release_receipt_latch_locked(leg_ref)
+            leg_ref["receiptPolling"] = False
             return
         # Chain proof belongs to the poller's original request. Resolve pending
         # binding/ownership before writing first receipt, including an earlier
@@ -7977,7 +7961,7 @@ def _settle_receipt(leg_ref, receipt):
             hops += 1
         if leg is not leg_ref:
             # 重定向即释放旧腿闩锁（闩锁在转移时已移交/归属落定腿）——否则旧腿
-            # 闩锁永挂（无 receipt/无 incomplete）→ run 被 retention pin 死
+            # 闩锁永挂（无 receipt/无 incomplete）
             leg_ref["receiptPolling"] = False
         if leg.get("windowClosed"):
             # 回写前核验腿未被冻结——关窗后的回写丢弃并释放闩锁
@@ -8016,7 +8000,7 @@ def _settle_incomplete_locked(leg_ref, why):
         # probe cannot establish that chain, so it cannot fail the formal
         # request either. Keep its diagnostic and one-poller latch locally.
         if leg_ref.get("windowClosed"):
-            _release_receipt_latch_locked(leg_ref)
+            leg_ref["receiptPolling"] = False
         elif leg_ref.get("tReceiptMs") is None and not leg_ref.get("incomplete"):
             leg_ref["incomplete"] = why
         return
@@ -8024,7 +8008,6 @@ def _settle_incomplete_locked(leg_ref, why):
     # 失败回写经 dup→formal 链重定向（receipt 路径归落定腿）。闩锁纪律：
     # 落定腿闩锁保持（「每腿至多一个 poller」——incomplete 落定后不起
     # 第二 poller）；leg_ref 重定向后释放。闩锁+incomplete/receipt 必居其一，
-    # run 不被 retention pin 死。
     leg = leg_ref
     hops = 0
     while leg.get("dup") and isinstance(leg.get("_dupOf"), dict) and hops < 8:

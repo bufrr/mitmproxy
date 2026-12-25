@@ -2122,25 +2122,22 @@ class TestR25BoundedStore(unittest.TestCase):
         finally:
             A.RETENTION_RUNS = orig_n
 
-    def test_retention_pins_active_poller(self):
-        """R25：有活动 poller 的腿 pin 住不回收；poller 结束后可被回收。"""
+    def test_retention_pins_only_open_windows(self):
+        """v10.52: an open window is never pruned; a latch left on a closed run's leg does not keep it."""
         orig_n = A.RETENTION_RUNS
         A.RETENTION_RUNS = 1
         try:
             A.STORE.mark_open("run-pin")
             leg = A.STORE.new_leg("run-pin", "okx", "bsc", {"t": 1.0, "tw": "x"})
-            leg["receiptPolling"] = True  # 模拟 inflight poller
+            leg["receiptPolling"] = True
+            with A.STORE.lock:
+                self.assertTrue(A.STORE._run_pinned_locked("run-pin"))
             A.STORE.mark_close("run-pin")
             for i in range(3):
                 self._mk_run(f"run-q{i}")
-            self.assertIsNone(
-                A.STORE.timeline("run-pin").get("gone"), "活动 poller 腿须 pin 住"
-            )
-            leg["receiptPolling"] = False  # poller 结束
-            self._mk_run("run-q3")
-            self.assertTrue(
-                A.STORE.timeline("run-pin").get("gone"), "poller 结束后可回收"
-            )
+            self.assertTrue(A.STORE.timeline("run-pin").get("gone"))
+            A._settle_receipt(leg, {"chain": "bsc", "status": 1})  # a late poller of the pruned run is harmless
+            self.assertIsNone(leg.get("tReceiptMs"))
         finally:
             A.RETENTION_RUNS = orig_n
 
@@ -3249,7 +3246,7 @@ class TestR22SlotBinding(unittest.TestCase):
 
     def test_freeze_backfill_is_terminal(self):
         """关窗补写在输出层确定性成立：重复拉取一致；已有 incomplete（poll 失败写入）
-        不被补写覆盖；内部腿态不被 timeline 修改（R25 pin 语义不受影响）。"""
+        不被补写覆盖；内部腿态不被 timeline 修改。"""
         A.STORE.mark_open("run-tm", manifest={"rounds": 1})
         A.addons[0].request(
             FakeFlow(
@@ -5294,7 +5291,7 @@ class TestR9OrderIdentityBoundaries(unittest.TestCase):
     def test_transfer_inflight_poller_receipt_redirects_to_new_formal(self):
         """①闩锁残余（成功路径）：Y 先响应带 hash 成 formal 并起 poller；X 身份揭示
         触发移交后，Y 的在飞 poller 成功回写必须经 dup→formal 重定向落 X，且闩锁是
-        **移交**不是复制——Y 闩锁释放，否则关窗后 run 被 R25 pin 死永不回收。"""
+        **移交**不是复制——Y 闩锁释放，开窗内不起第二 poller。"""
         run = "run-r9p"
         A.STORE.mark_open(
             run,
@@ -5336,31 +5333,26 @@ class TestR9OrderIdentityBoundaries(unittest.TestCase):
             "L3′ 起点同样按最早请求",
         )
 
-    def test_transfer_then_close_releases_both_latches(self):
-        """v10.52: the poller of a transferred leg that answers (or stops) after the close releases the new formal
-        leg's latch too; the closed run is not pinned and the stopped poller made no RPC call."""
-        calls = []
-        for i, finish in enumerate((
-            lambda leg: A._settle_receipt(leg, self._receipt_ok()),
-            lambda leg: self.REAL_POLL(leg["runId"], leg, "bsc", leg["txHash"], lambda *a, **k: calls.append(a)),
-        )):
-            run, h = f"run-close{i}", "0x" + f"c{i}" * 32
-            A.STORE.mark_open(run, manifest={"version": 1, "runId": run, "rounds": 2,
-                                             "legs": [{"platform": "binance", "chain": "bsc", "rounds": 2}]})
-            fx = self._req()
-            time.sleep(0.02)
-            fy = self._req()
-            self._resp(fy, f"oid-C{i}", f"cid-C{i}", h)
-            self._resp(fx, f"oid-C{i}", f"cid-C{i}", h)
-            lx, ly = A.STORE.legs[run]
-            self.assertTrue(lx.get("receiptPolling"))
-            A.STORE.mark_close(run)
-            finish(ly)
-            self.assertFalse(lx.get("receiptPolling"))
-            self.assertIsNone(lx.get("tReceiptMs"), "nothing is written after the close")
-            with A.STORE.lock:
-                self.assertFalse(A.STORE._run_pinned_locked(run))
-        self.assertEqual(calls, [])
+    def test_poller_stops_when_its_window_closes(self):
+        """v10.52: no RPC after the close, also between the chains of an unknown-chain poll; the latch is released."""
+        for closed_at in (0, 1):
+            run = f"run-close{closed_at}"
+            A.STORE.mark_open(run)
+            leg = A.STORE.new_leg(run, "okx", None, {"t": 1.0, "tw": "x"})
+            leg["receiptPolling"] = True
+            h, calls = "0x" + f"c{closed_at}" * 32, []
+            self.assertGreater(len(A._receipt_candidates(None, h)), 1)
+
+            def rpc(*a, **k):
+                calls.append(a)
+                A.STORE.mark_close(run)
+
+            if closed_at == 0:
+                A.STORE.mark_close(run)
+            self.REAL_POLL(run, leg, None, h, rpc)
+            self.assertEqual(len(calls), closed_at)
+            self.assertFalse(leg.get("receiptPolling"))
+            self.assertIsNone(leg.get("incomplete"))
 
     def test_transfer_inflight_poller_timeout_redirects_to_new_formal(self):
         """①闩锁残余（失败路径）：移交后 Y 的在飞 poller 超时——incomplete 同样重定向
