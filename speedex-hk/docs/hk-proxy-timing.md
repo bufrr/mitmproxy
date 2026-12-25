@@ -365,7 +365,7 @@ diag.orderReqUnbound）；实证链无对应 manifest 槽/容量已满 → unbou
   orchestrator 把 degraded/degradedReason 透传进 raw sidecar（public DTO 已登记两键）；
   dashboard 最近任务详情对 degraded/gone/error/overflow 批次**不汇总时长**（只列腿级
   明细与原因）。
-- **overflow（R22 单窗预算）**：每 run ≤200 腿（`MAX_LEGS_PER_RUN`）/ ≤2000 事件
+- **overflow（R22 单窗预算）**：每 run ≤400 腿（`MAX_LEGS_PER_RUN`）/ ≤2000 事件
   （`MAX_EVENTS_PER_RUN`），超限截断丢弃并在 timeline 标 `overflow={legs,events}`——
   防预览风暴（fomo 页面键入/报价刷新自发多次 POST）打爆小内存 VM；宁缺毋滥。
 - **窗口纪律（R09）**：拒绝多窗并存——`/mark` 开新窗显式关闭其余开窗（旧腿冻结保留

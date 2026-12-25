@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.51"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.52"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -2883,6 +2883,15 @@ class TestR22PreviewRoleAndBudgets(unittest.TestCase):
         self.assertEqual(exec_legs[0]["orderRequestSource"], "fomo-privy-sign")
         self.assertIsNotNone(exec_legs[0]["hkL1aMs"])
         self.assertEqual(len(tl["legs"]), 3, "2 preview + 1 execution；占位被消费")
+
+    def test_window_budget_holds_a_full_three_platform_batch(self):
+        """v10.52: 218 order requests (the largest observed batch) stay under the production leg budget."""
+        A.STORE.mark_open("run-full")
+        for _ in range(218):
+            A.addons[0].request(FakeFlow("web3.okx.com", "/priapi/v6/dx/trade/multi/broadcast", "POST", "{}"))
+        tl = A.STORE.timeline("run-full")
+        self.assertEqual(len(tl["legs"]), 218)
+        self.assertFalse((tl.get("overflow") or {}).get("legs"))
 
     def test_window_budgets_legs_and_events(self):
         """单 run 腿/事件预算——超限截断并标 overflow（内存有界；防预览风暴）。"""
@@ -7410,7 +7419,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.21-market-tap-okx-logo-v10.51")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.25-leg-cap-400-v10.52")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -11967,7 +11976,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-okx-logo-v10.51")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-leg-cap-400-v10.52")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12479,7 +12488,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.21-market-tap-okx-logo-v10.51")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-leg-cap-400-v10.52")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
