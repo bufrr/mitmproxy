@@ -786,6 +786,15 @@ strict channel separation and zero `logoBase64` retention:
 - **Unchanged**: units (`allow_hosts`), `install.sh`, trade-order/success hooks, `schemaVersion`.
 - **Tests**: `TestMarketTapOkxLogoV1051`.
 
+## 2026.12.25-leg-cap-400-v10.52
+
+Raises the per-run leg budget `MAX_LEGS_PER_RUN` from 200 to 400. OKX sends each order over several transports and every
+copy is a leg, so a three-platform batch with 108 orders reached 204 and 218 legs and its last copies were refused
+(`overflow.legs`). `MAX_EVENTS_PER_RUN` (2000), anchors, timing, success rules, `allow_hosts`, units and `schemaVersion`
+are unchanged.
+
+- **Tests**: `test_production_leg_budget_is_400`, `test_window_budgets_legs_and_events`.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

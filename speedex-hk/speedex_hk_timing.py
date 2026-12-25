@@ -489,7 +489,9 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # `contractAddress` + `sendTimeMillis` (`sendTs` / signed `sendToProxyMs`), and records channel-scoped `addrFirst`
 # entries. `_MarketTap.snapshot` scopes `okxSendToProxy` strictly to `dex-market-memepump-new-token` and adds separate
 # `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
-ADDON_VERSION = "2026.12.21-market-tap-okx-logo-v10.51"
+# v10.52 (2026-12-25): MAX_LEGS_PER_RUN 200 → 400. OKX sends one order over several transports and every copy is
+# a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. Anchors, timing and success unchanged.
+ADDON_VERSION = "2026.12.25-leg-cap-400-v10.52"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -534,7 +536,7 @@ GONE_IDS_MAX = 200
 # 单窗采集预算——腿/事件超限截断并计 overflow（timeline 如实标注）。防预览
 # 风暴（fomo 页面键入/报价刷新自发多次 POST）与异常流量打爆小内存 VM；超限即丢，
 # 宁缺毋滥。
-MAX_LEGS_PER_RUN = 200
+MAX_LEGS_PER_RUN = 400
 MAX_EVENTS_PER_RUN = 2000
 
 # 早到 WS 帧缓冲预算——成功/身份帧先于其 HTTP 响应到达时暂存
