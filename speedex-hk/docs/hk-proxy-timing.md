@@ -4,7 +4,7 @@
 > **当前实现**（addon：`deploy/hk-proxy/speedex_hk_timing.py`，安装/单元：
 > `deploy/hk-proxy/install.sh` / `speedex-mitm.service`；EU 客户端：
 > `scripts/lib/hk-timing-client.mjs` + `scripts/lib/batch-egress.mjs`）。版本事实以代码
-> 常量为准：`ADDON_VERSION`（当前 `2026.09.12-head-v4`）经 `/health` 与 timeline 自证——
+> 常量为准：`ADDON_VERSION`经 `/health` 与 timeline 自证——
 > 某节点实际部署版本只信该节点 `/health` 回包，不信本文。备选方案、工期估算与 NDJSON
 > 落盘等草案内容已移文末「附录 A：历史方案」。
 

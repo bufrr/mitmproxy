@@ -793,7 +793,12 @@ copy is a leg, so a three-platform batch with 108 orders reached 204 and 218 leg
 (`overflow.legs`). `MAX_EVENTS_PER_RUN` (2000), anchors, timing, success rules, `allow_hosts`, units and `schemaVersion`
 are unchanged.
 
-- **Tests**: `test_window_budget_holds_a_full_three_platform_batch`, `test_window_budgets_legs_and_events`.
+A receipt poller now stops within one poll interval after its window closes; before, it kept calling the chain RPC for up to
+`RECEIPT_POLL_TIMEOUT_S` although a frozen leg discards the result. A poller whose leg was transferred to an earlier copy
+releases the latch of the new formal leg too, so a closed run is no longer kept forever.
+
+- **Tests**: `test_production_leg_budget_is_400`, `test_window_budgets_legs_and_events`,
+  `test_transfer_then_close_releases_both_latches`.
 
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 

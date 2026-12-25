@@ -490,7 +490,9 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # entries. `_MarketTap.snapshot` scopes `okxSendToProxy` strictly to `dex-market-memepump-new-token` and adds separate
 # `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
 # v10.52 (2026-12-25): MAX_LEGS_PER_RUN 200 → 400. OKX sends one order over several transports and every copy is
-# a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. Anchors, timing and success unchanged.
+# a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. A receipt poller now stops when its leg's
+# window closes (its result was already discarded) and releases the latch of every leg it answers for, so a closed run
+# is never pinned after a formal transfer. Anchors, timing and success unchanged.
 ADDON_VERSION = "2026.12.25-leg-cap-400-v10.52"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
@@ -7759,6 +7761,9 @@ def _poll_receipt(run_id, leg_ref, chain, tx_hash, jsonrpc=None):
     state = {c: {"rpcs": _receipt_rpcs(CHAINS[c]), "idx": 0, "misses": 0} for c in candidates}
     errors, consecutive_errors, last_error = 0, 0, None
     while True:
+        if leg_ref.get("windowClosed"):
+            _settle_incomplete(leg_ref, "window closed")  # a frozen leg takes no receipt: releases the latch only
+            return
         # v10.41: a same-nonce replacement bound to this leg (Store.bind_axiom_evm_replacement) switches the poll
         # to the replacement hash, deadline ≥ bind + AXIOM_EVM_REPLACEMENT_RECEIPT_EXTEND_S; identity checks
         # below then pin that hash. No switch → unchanged behaviour.
@@ -7943,11 +7948,21 @@ def _axiom_evm_replacement_resolve(store, rid, key, wallet, rpc):
         _axiom_evm_spawn(_poll_receipt, leg.get("runId"), leg, leg.get("chain"), h, rpc)
 
 
+def _release_receipt_latch_locked(leg_ref):
+    """(STORE.lock held) Release the latch of the poller's leg and of the formal leg it was transferred to."""
+    leg, hops = leg_ref, 0
+    leg["receiptPolling"] = False
+    while leg.get("dup") and isinstance(leg.get("_dupOf"), dict) and hops < 8:
+        leg = leg["_dupOf"]
+        leg["receiptPolling"] = False
+        hops += 1
+
+
 def _settle_receipt(leg_ref, receipt):
     promote = None
     with STORE.lock:
         if leg_ref.get("windowClosed") or leg_ref.get("_anchorVeto"):
-            leg_ref["receiptPolling"] = False
+            _release_receipt_latch_locked(leg_ref)
             return
         # Chain proof belongs to the poller's original request. Resolve pending
         # binding/ownership before writing first receipt, including an earlier
@@ -8001,7 +8016,7 @@ def _settle_incomplete_locked(leg_ref, why):
         # probe cannot establish that chain, so it cannot fail the formal
         # request either. Keep its diagnostic and one-poller latch locally.
         if leg_ref.get("windowClosed"):
-            leg_ref["receiptPolling"] = False
+            _release_receipt_latch_locked(leg_ref)
         elif leg_ref.get("tReceiptMs") is None and not leg_ref.get("incomplete"):
             leg_ref["incomplete"] = why
         return

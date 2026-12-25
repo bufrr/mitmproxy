@@ -2884,14 +2884,14 @@ class TestR22PreviewRoleAndBudgets(unittest.TestCase):
         self.assertIsNotNone(exec_legs[0]["hkL1aMs"])
         self.assertEqual(len(tl["legs"]), 3, "2 preview + 1 execution；占位被消费")
 
-    def test_window_budget_holds_a_full_three_platform_batch(self):
-        """v10.52: 218 order requests (the largest observed batch) stay under the production leg budget."""
+    def test_production_leg_budget_is_400(self):
+        """v10.52: the production budget keeps exactly 400 legs and counts the 401st as dropped."""
         A.STORE.mark_open("run-full")
-        for _ in range(218):
+        for _ in range(401):
             A.addons[0].request(FakeFlow("web3.okx.com", "/priapi/v6/dx/trade/multi/broadcast", "POST", "{}"))
         tl = A.STORE.timeline("run-full")
-        self.assertEqual(len(tl["legs"]), 218)
-        self.assertFalse((tl.get("overflow") or {}).get("legs"))
+        self.assertEqual(len(tl["legs"]), 400)
+        self.assertEqual((tl.get("overflow") or {}).get("legs"), 1)
 
     def test_window_budgets_legs_and_events(self):
         """单 run 腿/事件预算——超限截断并标 overflow（内存有界；防预览风暴）。"""
@@ -4986,6 +4986,7 @@ class TestR9OrderIdentityBoundaries(unittest.TestCase):
     扣在 dup 上吞掉后续帧。"""
 
     PO = "/bapi/defi/v2/private/wallet-direct/web-dex/place-order"
+    REAL_POLL = staticmethod(A._poll_receipt)  # setUp replaces the module's one
 
     def setUp(self):
         fresh()
@@ -5334,6 +5335,32 @@ class TestR9OrderIdentityBoundaries(unittest.TestCase):
             round(lx["tReceiptMs"] - lx["tOrderOutMs"], 1),
             "L3′ 起点同样按最早请求",
         )
+
+    def test_transfer_then_close_releases_both_latches(self):
+        """v10.52: the poller of a transferred leg that answers (or stops) after the close releases the new formal
+        leg's latch too; the closed run is not pinned and the stopped poller made no RPC call."""
+        calls = []
+        for i, finish in enumerate((
+            lambda leg: A._settle_receipt(leg, self._receipt_ok()),
+            lambda leg: self.REAL_POLL(leg["runId"], leg, "bsc", leg["txHash"], lambda *a, **k: calls.append(a)),
+        )):
+            run, h = f"run-close{i}", "0x" + f"c{i}" * 32
+            A.STORE.mark_open(run, manifest={"version": 1, "runId": run, "rounds": 2,
+                                             "legs": [{"platform": "binance", "chain": "bsc", "rounds": 2}]})
+            fx = self._req()
+            time.sleep(0.02)
+            fy = self._req()
+            self._resp(fy, f"oid-C{i}", f"cid-C{i}", h)
+            self._resp(fx, f"oid-C{i}", f"cid-C{i}", h)
+            lx, ly = A.STORE.legs[run]
+            self.assertTrue(lx.get("receiptPolling"))
+            A.STORE.mark_close(run)
+            finish(ly)
+            self.assertFalse(lx.get("receiptPolling"))
+            self.assertIsNone(lx.get("tReceiptMs"), "nothing is written after the close")
+            with A.STORE.lock:
+                self.assertFalse(A.STORE._run_pinned_locked(run))
+        self.assertEqual(calls, [])
 
     def test_transfer_inflight_poller_timeout_redirects_to_new_formal(self):
         """①闩锁残余（失败路径）：移交后 Y 的在飞 poller 超时——incomplete 同样重定向
