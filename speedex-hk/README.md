@@ -795,6 +795,23 @@ are unchanged.
 
 - **Tests**: `test_production_leg_budget_is_400`, `test_window_budgets_legs_and_events`.
 
+## 2026.12.25-okx-rpc-batch-v10.53
+
+An OKX sell that signs approve + swap together (`eth_approveAndSwap`; seen through Tokyo and LA) is sent to the nodes in
+`OKX_RPC_HOSTS` as one JSON-RPC batch, `[approve, swap]`. The order starts there, before OKX's own `batchBroadcast`.
+
+- **Request**: a batch of 1..4 `eth_sendRawTransaction` calls with exactly one non-approve transaction (by the signed calldata,
+  the rule of `_okx_batch_broadcast_ids`) is an `okx-evm-send` anchor of that swap. Any other entry, an undecodable transaction, no
+  swap, two swaps or doubled ids → not an order.
+- **Reply**: only the entry with the swap's id counts, in any order; a missing or doubled entry, or one object for the whole batch, is
+  rejected.
+- **Unanswered copies**: a slot transfer to an earlier request also merges the copies sent after it
+  (`_merge_late_sends_locked`). On BSC one sell goes to four nodes, so it adds up to four legs (`MAX_LEGS_PER_RUN` 400).
+- **Known limits**, if a node refuses the array (not seen yet): refused after OKX's own copy came in, the sell starts at OKX's
+  copy. Refused before it, the receipt normally still makes the array the start; if the window closes first, later rounds on
+  that chain can be `broadcast-anchor-unconfirmed`.
+- **Tests**: `test_rpc_batch_*`.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

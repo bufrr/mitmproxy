@@ -491,7 +491,9 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
 # v10.52 (2026-12-25): MAX_LEGS_PER_RUN 200 → 400. OKX sends one order over several transports and every copy is
 # a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. Anchors, timing and success unchanged.
-ADDON_VERSION = "2026.12.25-leg-cap-400-v10.52"
+# v10.53 (2026-12-25): an OKX approve + swap sent to a node as one JSON-RPC batch binds its single non-approve transaction, and
+# its reply entry is matched by id. A slot transfer to an earlier request also merges the unanswered copies sent after it.
+ADDON_VERSION = "2026.12.25-okx-rpc-batch-v10.53"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -2387,6 +2389,18 @@ def _okx_broadcast_request_ids(body):
     return out
 
 
+def _okx_rpc_send(call):
+    """The signed raw tx of one JSON-RPC 2.0 eth_sendRawTransaction call with a usable id, or None."""
+    if not isinstance(call, dict) or call.get("jsonrpc") != "2.0" or call.get("method") != "eth_sendRawTransaction":
+        return None
+    rid, params = call.get("id"), call.get("params")
+    if isinstance(rid, bool) or not isinstance(rid, (str, int)) or len(str(rid)) > 128:
+        return None
+    if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], str):
+        return None
+    return params[0] if re.fullmatch(r"0x(?:[0-9a-fA-F]{2}){16,131000}", params[0]) else None
+
+
 def _okx_rpc_request(host, path, method, headers, body):
     """Request classification only. Response on this exact flow supplies tx identity.
     Origin is a product-path filter, never an identity/security credential. Body/query
@@ -2414,17 +2428,32 @@ def _okx_rpc_request(host, path, method, headers, body):
     if host not in OKX_RPC_HOSTS or path != "/":
         return None
     obj = _j(body)
-    if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0" or obj.get("method") != "eth_sendRawTransaction":
-        return None
-    rid, params = obj.get("id"), obj.get("params")
-    if isinstance(rid, bool) or not isinstance(rid, (str, int)) or len(str(rid)) > 128:
-        return None
-    if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], str):
-        return None
-    if not re.fullmatch(r"0x(?:[0-9a-fA-F]{2}){16,131000}", params[0]):
-        return None
-    out = {"chain": OKX_RPC_HOSTS[host], "source": "okx-evm-send", "id": rid}
-    txh = _evm_raw_tx_hash(params[0])
+    batch = isinstance(obj, list)
+    if batch:
+        # approve + swap as one JSON-RPC batch: the order is its single non-approve send, by the signed calldata
+        # (same rule as _okx_batch_broadcast_ids). Anything else in the batch → not an order.
+        if len(obj) > 4:
+            return None
+        swaps = []
+        for call in obj:
+            raw_tx = _okx_rpc_send(call)
+            tx = _evm_signed_tx_call(raw_tx)
+            if tx is None:
+                return None
+            if tx["selector"] != _ERC20_APPROVE_SELECTOR:
+                swaps.append((raw_tx, call))
+        # Doubled ids: a reply could not be told apart from the approve's.
+        if len(swaps) != 1 or len({(type(call["id"]), call["id"]) for call in obj}) != len(obj):
+            return None
+        raw_tx, obj = swaps[0]
+    else:
+        raw_tx = _okx_rpc_send(obj)
+        if raw_tx is None:
+            return None
+    out = {"chain": OKX_RPC_HOSTS[host], "source": "okx-evm-send", "id": obj["id"]}
+    if batch:
+        out["batch"] = True
+    txh = _evm_raw_tx_hash(raw_tx)
     if txh:
         out["reqTxHash"] = txh
     return out
@@ -2451,6 +2480,13 @@ def _okx_rpc_response(meta, response):
         tx = _transaction_id_value(body.strip())
         return {"txHash": tx} if tx and not tx.startswith("0x") else {}
     obj = _j(body)
+    if meta.get("batch"):  # only the entry that answers the order's own call; one object = the node refused the whole batch
+        if not isinstance(obj, list):
+            return {"_reject": "not-a-batch-reply"}
+        own = [x for x in obj if isinstance(x, dict) and type(x.get("id")) is type(meta["id"]) and x.get("id") == meta["id"]]
+        if len(own) != 1:
+            return {"_reject": "id-mismatch"}
+        obj = own[0]
     if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0":
         return {"_reject": "not-jsonrpc"}
     if obj.get("error") is not None:
@@ -5044,6 +5080,7 @@ class Store:
             leg["receiptPolling"] = True
             formal["receiptPolling"] = False
         self._merge_anchor_locked(leg, formal.get("_anchor") or {}, source_leg=formal)
+        self._merge_late_sends_locked(leg)  # unanswered fanout copies between the two requests
 
     def _mark_dup_of_locked(self, leg, formal):
         """dup 腿登记归并目标 formal（已绑槽腿）并把 dup 腿已建立的独立锚
