@@ -349,7 +349,7 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # result.signature 等于映射签名的 transactionNotification 记 OKX 腿 channelArrivals {channel:"helius",
 # api:"transactionNotification"}（与 fullnode 同钟同形、首到冻结）。链域到达，不是平台成功。api-key query 不读不存。
 # v10.31 (2026-11-18): an OKX formal leg that binds its slot late (Solana /multi/broadcast pendingBind ->
-# receipt backfill) merges later same-txHash send legs as dup (_merge_late_sends_locked); before, they
+# receipt backfill) merges later same-txHash send legs as dup (_fold_sends_locked); before, they
 # stayed unresolved sends and poisoned every later OKX order on the chain (broadcast-anchor-unconfirmed).
 # v10.32 (2026-11-19): GMGN ws.gmgn.ai `wallet_trade_data` t=="hash" entries (per frame and hash, the first
 # entry with a string d.h decides; success iff its d.s is truthy, as GMGN's page find()) record a chain-domain
@@ -494,7 +494,8 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # v10.53 (2026-12-25): an OKX sell that signs approve + swap together is sent to the nodes (OKX_RPC_HOSTS) as one JSON-RPC
 # batch [approve, swap]. `_okx_rpc_request` took a single object only, so every such copy was dropped and the clock started at
 # OKX's later batchBroadcast. The batch now binds the swap (by signed calldata) and its reply entry is read by the swap's id.
-# A refused copy never starts the clock (_rpcRejected); a takeover folds the later copies and keeps the first receipt.
+# An order starts at the earliest request that carried its signed transaction (_fold_sends_locked): once one copy is proven, an
+# unanswered or refused copy no longer moves the start or blocks later rounds. Folding a copy keeps its success and first receipt.
 ADDON_VERSION = "2026.12.25-okx-rpc-batch-v10.53"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
@@ -4906,8 +4907,7 @@ class Store:
             and formal.get("anchorRole") == "order"
             and isinstance(leg.get("tOrderOutMs"), (int, float))
             and isinstance(formal.get("tOrderOutMs"), (int, float))
-            and not leg.get("_rpcRejected")
-            and (leg["tOrderOutMs"] < formal["tOrderOutMs"] or formal.get("_rpcRejected"))
+            and leg["tOrderOutMs"] < formal["tOrderOutMs"]
         ):
             # 请求无身份、身份由响应揭示时，后请求可能先响应先成 formal；
             # 最早请求的身份揭示后 formal 资格归最早请求（成功时刻按最早请求）
@@ -4928,13 +4928,12 @@ class Store:
         self._mark_dup_of_locked(leg, formal)
         return True
 
-    def _merge_late_sends_locked(self, formal):
-        """(lock held) v10.31: a formal OKX leg that binds its slot late (pendingBind ->
-        receipt backfill) absorbs same-run send legs that arrived after it with an
-        identical txHash; their request-time dedup ran while it had no slot. An earlier
-        send may still prove the start itself, so it stays pending, unless its node
-        refused it (_rpcRejected): then it is only another copy of this order.
-        reopened (_multiOrderSuspect) legs are never re-merged."""
+    def _fold_sends_locked(self, formal):
+        """(lock held) Fold every same-run send of the formal OKX leg's own transaction into
+        that order. The hash comes from the signed bytes, so once one copy is proven (reply,
+        receipt or platform request) all of them are this order, and the earliest request owns
+        it: a node's answer, refusal or silence never moves the start. Runs whenever a leg gets
+        its slot or its hash. Reopened (_multiOrderSuspect) legs are never folded again."""
         if (
             formal.get("platform") != "okx"
             or formal.get("anchorRole") != "order"
@@ -4948,6 +4947,7 @@ class Store:
         t0 = formal.get("tOrderOutMs")
         if not tx or not isinstance(t0, (int, float)):
             return
+        copies = []
         for other in self.legs.get(formal.get("runId"), []):
             other_tx = (other.get("_anchor") or {}).get("txHash")
             if (
@@ -4960,11 +4960,18 @@ class Store:
                 or other.get("_anchorVeto")
                 or other.get("_multiOrderSuspect")
                 or not isinstance(other.get("tOrderOutMs"), (int, float))
-                or (other["tOrderOutMs"] < t0 and not other.get("_rpcRejected"))
                 or not other_tx
                 or _ident_norm("txHash", other_tx) != _ident_norm("txHash", tx)
+                or self._dup_identity_conflict_locked(other, formal)
             ):
                 continue
+            copies.append(other)
+        first = min(copies, key=lambda x: x["tOrderOutMs"], default=None)
+        if first is not None and first["tOrderOutMs"] < t0:
+            first["anchorRole"] = "order"
+            self._transfer_formal_locked(first, formal)  # folds the remaining copies
+            return
+        for other in copies:
             # Same gates as request-time dedup (chain, all shared keys, veto).
             self._dedup_order_identity_locked(other)
 
@@ -5020,7 +5027,7 @@ class Store:
             )
             if b is not None:
                 leg["slot"] = b
-                self._merge_late_sends_locked(leg)
+                self._fold_sends_locked(leg)
             else:
                 leg["unbound"] = True
                 self.diag["orderReqUnbound"] += 1
@@ -5054,8 +5061,15 @@ class Store:
             if alias is not formal and alias.get("_dupOf") is formal:
                 alias["_dupOf"] = leg
         self.diag["orderReqDuplicate"] += 1
-        # 已落地证据随 formal 资格移交（首写不覆盖本腿已有值）；dup 腿清空成功/receipt
-        # ——成功永不留在 dup 腿（移交同律）
+        self._move_evidence_locked(formal, leg)
+        self._merge_anchor_locked(leg, formal.get("_anchor") or {}, source_leg=formal)
+        self._fold_sends_locked(leg)
+
+    def _move_evidence_locked(self, dup, owner):
+        """（须持锁）已落地证据归 owner，dup 腿清空——成功/receipt 永不留在 dup 腿。
+        owner 已有的成功不覆盖；receipt 与各链通道取最早一次观察。"""
+        if owner.get("windowClosed"):
+            return
         for k in (
             "tSuccessPushMs",
             "wsSha",
@@ -5063,32 +5077,30 @@ class Store:
             "successAnchorKeys",
             "txHash",
         ):
-            if leg.get(k) is None and formal.get(k) is not None:
-                leg[k] = formal[k]
+            if owner.get(k) is None and dup.get(k) is not None:
+                owner[k] = dup[k]
             if k != "txHash":
-                formal[k] = None
-        # Both copies poll the same receipt: keep the first observation, whichever leg made it.
-        if formal.get("tReceiptMs") is not None and (
-            leg.get("tReceiptMs") is None or formal["tReceiptMs"] < leg["tReceiptMs"]
+                dup[k] = None
+        # Every copy polls the same receipt, so either leg may have seen it first.
+        if dup.get("tReceiptMs") is not None and (
+            owner.get("tReceiptMs") is None or dup["tReceiptMs"] < owner["tReceiptMs"]
         ):
-            leg["tReceiptMs"], leg["receipt"] = formal["tReceiptMs"], formal.get("receipt")
-        formal["tReceiptMs"] = formal["receipt"] = None
+            owner["tReceiptMs"], owner["receipt"] = dup["tReceiptMs"], dup.get("receipt")
+        dup["tReceiptMs"] = dup["receipt"] = None
         # Chain-channel diagnostics share the same request anchor. An alias was
         # excluded from collection, so retain each channel's first observation
         # when that earlier request becomes formal after receipt backfill.
-        for channel, arrival in formal.pop("_channelArrivals", {}).items():
-            arrivals = leg.setdefault("_channelArrivals", {})
+        for channel, arrival in dup.pop("_channelArrivals", {}).items():
+            arrivals = owner.setdefault("_channelArrivals", {})
             first = arrivals.get(channel)
             if first is None or arrival["tMs"] < first["tMs"]:
                 arrivals[channel] = arrival
-        if formal.get("receiptPolling"):
-            # 闩锁移交（不是复制）——在飞 poller 回写经 _settle_receipt/_settle_incomplete
-            # 的 dup→formal 重定向落本腿；旧 formal 闩锁必须释放，否则其永挂
-            # （无 receipt/无 incomplete）→ run 被 retention pin 死永不回收
-            leg["receiptPolling"] = True
-            formal["receiptPolling"] = False
-        self._merge_anchor_locked(leg, formal.get("_anchor") or {}, source_leg=formal)
-        self._merge_late_sends_locked(leg)  # the fanout copies between the two requests
+        # 闩锁移交（不是复制）——dup 腿在飞 poller 的回写经 _settle_receipt/_settle_incomplete
+        # 的 dup→owner 重定向落 owner；dup 闩锁必须释放，否则其永挂（无 receipt/无
+        # incomplete）→ run 被 retention pin 死永不回收。链未知的 dup 仍自证自己的链，闩锁留本腿。
+        if dup.get("receiptPolling") and dup.get("chain"):
+            owner["receiptPolling"] = True
+            dup["receiptPolling"] = False
 
     def _mark_dup_of_locked(self, leg, formal):
         """dup 腿登记归并目标 formal（已绑槽腿）并把 dup 腿已建立的独立锚
@@ -5097,6 +5109,7 @@ class Store:
         000000，docs/binance.md §90），成功帧据此仍能正向落到 formal 腿。首次观察冻结
         ——formal 已有的键不覆盖；不等 = 身份冲突（不猜，记 diag.anchorConflict）。"""
         leg["_dupOf"] = formal
+        self._move_evidence_locked(leg, formal)
         self._merge_anchor_locked(formal, leg.get("_anchor") or {}, source_leg=leg)
 
     def _merge_anchor_locked(self, target, kv, source_leg=None):
@@ -5134,25 +5147,14 @@ class Store:
             if leg.get("windowClosed"):
                 return
             if not self._dedup_order_identity_locked(leg, allow_transfer=True):
-                self._merge_late_sends_locked(leg)
-
-    def reject_broadcast(self, leg):
-        """The node refused this request: it proves nothing, so it never starts the clock.
-        If a receipt had already made it the formal order, the earliest other copy takes over."""
-        with self.lock:
-            if leg.get("windowClosed"):
-                return
-            leg["_rpcRejected"] = True
-            copies = [x for x in self.legs.get(leg.get("runId"), []) if x.get("_dupOf") is leg]
-            for copy in sorted(copies, key=lambda x: x["tOrderOutMs"]):
-                self._dedup_order_identity_locked(copy, allow_transfer=True)
+                self._fold_sends_locked(leg)
 
     def bind_shared_sol_send(self, leg):
         """Bind an OKX platform order to the earliest exact shared-transport send.
 
         Nozomi cannot consume a slot from its own ack/receipt. Once OKX
         /multi/broadcast supplies the same signature, its chain-proof may complete
-        a pending Solana slot, then transfer the formal slot to the earliest send.
+        a pending Solana slot; _fold_sends_locked then gives it to the earliest send.
         """
         with self.lock:
             if (
@@ -5188,11 +5190,10 @@ class Store:
             candidates = [x for x in candidates if x.get("tOrderOutMs") <= leg.get("tOrderOutMs")]
             if not candidates:
                 return False
-            target = min(candidates, key=lambda x: x["tOrderOutMs"])
             if leg.get("slot") is None:
                 # Solana /broadcast has no numeric chain ID. The exact matched
                 # Nozomi request already proves Solana, so this is not a chain guess.
-                chain = target.get("chain")
+                chain = candidates[0].get("chain")
                 if not chain:
                     return False
                 slot = self._bind_slot_locked(leg.get("runId"), "okx", chain)
@@ -5201,11 +5202,7 @@ class Store:
                 leg["chain"] = chain
                 leg["pendingBind"] = False
                 leg["slot"] = slot
-            target["anchorRole"] = "order"
-            self._transfer_formal_locked(target, leg)
-            for other in candidates:
-                if other is not target:
-                    self._dedup_order_identity_locked(other, allow_transfer=True)
+            self._fold_sends_locked(leg)
             return True
 
     def confirm_broadcast_identity(self, leg):
@@ -5216,8 +5213,6 @@ class Store:
         with self.lock:
             if leg.get("windowClosed") or leg.get("_anchorVeto") or not (leg.get("_anchor") or {}).get("txHash"):
                 return
-            if leg.get("_rpcRejected"):
-                return  # the receipt proves the transaction, not this refused copy of it
             # Shared Nozomi transport cannot self-prove OKX platform ownership.
             # Only same-signature /multi/broadcast dedup may transfer a formal slot.
             if leg.get("_platformOrderRequired") and leg.get("anchorRole") == "send":
@@ -5252,7 +5247,7 @@ class Store:
         b = self._bind_slot_locked(leg["runId"], leg["platform"], chain)
         if b is not None:
             leg["slot"] = b  # 槽位绑定不写 round（授权轮号不由到达序推导）
-            self._merge_late_sends_locked(leg)
+            self._fold_sends_locked(leg)
         else:
             leg["unbound"] = True
             self.diag["orderReqUnbound"] += 1
@@ -5283,7 +5278,7 @@ class Store:
             b = self._bind_slot_locked(leg["runId"], leg["platform"], chain)
             if b is not None:
                 leg["slot"] = b  # 槽位绑定不写 round（授权轮号不由到达序推导）
-                self._merge_late_sends_locked(leg)
+                self._fold_sends_locked(leg)
             else:
                 leg["unbound"] = True
                 self.diag["orderReqUnbound"] += 1
@@ -9150,11 +9145,8 @@ class SpeedexHkTiming:
         # 晋升门（2026-09-19 v8）：响应 _reject（非 200/超尺寸/非 JSON-RPC/id 不配）
         # 不晋升——传输/流完整性失败时请求侧推导身份不能单独证明受理；JSON-RPC
         # error（already known/nonce too low 等，id 匹配）= 端点已处理，晋升照常。
-        if flow.metadata.get("speedex_rpc"):
-            if ids.get("_reject"):
-                STORE.reject_broadcast(leg)
-            else:
-                STORE.confirm_broadcast_identity(leg)
+        if flow.metadata.get("speedex_rpc") and not ids.get("_reject"):
+            STORE.confirm_broadcast_identity(leg)
         STORE.dedup_order_identity(leg)
         STORE.bind_shared_sol_send(leg)
         # 闩锁启动 poller——每腿至多一个，轮询腿锁定 hash

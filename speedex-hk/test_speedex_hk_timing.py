@@ -8104,33 +8104,34 @@ class TestExactBroadcastAnchors(unittest.TestCase):
                 A.addons[0].response(again[0]); A.addons[0].response(late2)
                 self.assertEqual([x[1:] for x in self.orders()], [(t0, None), (t1, None)])
 
-    def test_rpc_batch_refused_copy_never_starts_the_clock(self):
-        # Whatever the order of the refusal, OKX's own copy and the receipt.
+    def test_rpc_batch_answers_never_move_the_start(self):
+        """Whatever the order of a refusal, OKX's own copy, the receipt and the push: one order, from the first request."""
         import itertools
-        for order in itertools.permutations(("refuse", "late", "receipt")):
+        for order in itertools.permutations(("refuse", "late", "receipt", "push")):
+            if order.index("push") < order.index("late"):
+                continue  # the push names the order OKX's copy created
             with self.subTest(order=order):
                 self.setUp()
-                _, _, (direct,), late = self.fanout(copies=1)
-                self.send(direct)
+                _, tx, direct, late = self.fanout(copies=2)
+                t0, seen = self.clock, {}
+                self.send(*direct)
                 for step in order:
+                    seen[step] = self.clock
                     if step == "late":
-                        t_late = self.clock
-                        self.send(late); A.addons[0].response(late)
+                        self.send(late, step=0); A.addons[0].response(late)
                     elif step == "refuse":
-                        self.refuse(direct)
+                        self.refuse(direct[0])
+                    elif step == "receipt":
+                        self.settle(direct[1])
                     else:
-                        self.settle(direct)
+                        A.addons[0].websocket_message(ws_frame("wsdexpri.okx.com", json.dumps({"arg": {"channel": "dex-swap-order-info"},
+                            "data": {"dexData": {"status": "1", "orderId": "order-1", "transactionHash": tx}}})))
                     self.clock += 50
-                got = self.orders()
-                self.assertEqual([(x[1], x[2]) for x in got], [(t_late, None)])
-                self.assertNotEqual(got[0][0], "okx-evm-send")
-
-    def test_rpc_batch_refused_first_copy_leaves_the_start_to_the_accepted_one(self):
-        _, _, direct, late = self.fanout(copies=2)
-        self.send(direct[0]); t1 = self.clock
-        self.send(direct[1], late)
-        self.refuse(direct[0]); A.addons[0].response(direct[1]); A.addons[0].response(late)
-        self.assertEqual(self.orders(), [("okx-evm-send", t1, None)])
+                self.assertEqual(self.orders(), [("okx-evm-send", t0, None)])
+                tl = A.STORE.timeline(self.run, full=True)
+                row = next(x for x in tl["legs"] if x["tOrderOutMs"] == t0)
+                self.assertEqual((row["hkL1aMs"], row["hkL3Ms"]), (seen["push"] - t0, seen["receipt"] - t0))
+                self.assertEqual(tl["counts"]["attempted"], 1)
 
     def test_rpc_batch_already_known_confirms_the_copy(self):
         raws, _, _, late = self.fanout(copies=0)
@@ -8249,16 +8250,15 @@ class TestExactBroadcastAnchors(unittest.TestCase):
         self.assertEqual(leg['txHash'], A._evm_raw_tx_hash(self.EVM_BODY))
         self.assertEqual(A.STORE.timeline(self.run)['counts']['attempted'], 1)
 
-    def test_unconfirmed_earlier_broadcast_never_leaves_a_shorter_qualified_timer(self):
+    def test_earlier_unanswered_broadcast_owns_the_start(self):
         raw = self.raw(); A.addons[0].request(raw)
         self.clock += 1000
         late = self.platform(); A.addons[0].request(late); A.addons[0].response(late)
         self.clock += 10; A.addons[0].websocket_message(self.success())
         tl = A.STORE.timeline(self.run, full=True)
         row = next(x for x in tl['legs'] if x.get('anchorRole') == 'order' and not x.get('dup'))
-        self.assertIsNone(row['hkL1aMs'])
-        self.assertEqual(row['incomplete'], 'broadcast-anchor-unconfirmed')
-        self.assertEqual(row['chainHead']['status'], 'broadcast-anchor-unconfirmed')
+        self.assertEqual(row['hkL1aMs'], 1010, 'the same signed transaction left 1000 ms before OKX own copy')
+        self.assertIsNone(row['incomplete'])
         A.addons[0].response(raw)
         tl = A.STORE.timeline(self.run, full=True)
         row = next(x for x in tl['legs'] if x.get('anchorRole') == 'order' and not x.get('dup'))
