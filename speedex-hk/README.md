@@ -795,6 +795,21 @@ are unchanged.
 
 - **Tests**: `test_production_leg_budget_is_400`, `test_window_budgets_legs_and_events`.
 
+## 2026.12.25-okx-rpc-batch-v10.53
+
+An OKX sell that signs approve + swap together (`eth_approveAndSwap`; seen through Tokyo and LA) is sent to the nodes in
+`OKX_RPC_HOSTS` as one JSON-RPC batch, `[approve, swap]`. `_okx_rpc_request` accepted a single object only, so all of these
+copies were dropped and the leg started at OKX's own, later `batchBroadcast`: the proxy E2E read too short by that delay.
+
+- **Request**: a batch of 1..4 `eth_sendRawTransaction` calls with exactly one non-approve transaction (by the signed calldata,
+  the rule of `_okx_batch_broadcast_ids`) is an `okx-evm-send` anchor of that swap. Any other entry, an undecodable transaction, no
+  swap or two swaps → not an order.
+- **Reply**: only the entry with the swap's id counts, in any order; a missing or doubled entry, or one object for the whole batch, is
+  rejected.
+- **Unchanged**: single-object requests, `allow_hosts`, units, `install.sh`, success rules, `schemaVersion`. On BSC such a sell now has
+  up to four more legs (`MAX_LEGS_PER_RUN` 400).
+- **Tests**: `test_rpc_batch_*`.
+
 ## Local instance (`SPEEDEX_HK_INSTANCE=local`, 2026-11-27)
 
 A MITM instance on the EU host itself (dashboard / research Chrome host), so EU-egress batches are captured with the same

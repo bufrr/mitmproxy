@@ -491,7 +491,10 @@ MARK_TTL_S = 1800.0  # 窗口兜底寿命（EU 崩了没 close 时防环境流�
 # `okxLogoSendToProxy` for `dex-market-new-token-logo-update`.
 # v10.52 (2026-12-25): MAX_LEGS_PER_RUN 200 → 400. OKX sends one order over several transports and every copy is
 # a leg, so a three-platform batch (108 orders, 200+ legs) reached the cap. Anchors, timing and success unchanged.
-ADDON_VERSION = "2026.12.25-leg-cap-400-v10.52"
+# v10.53 (2026-12-25): an OKX sell that signs approve + swap together is sent to the nodes (OKX_RPC_HOSTS) as one JSON-RPC
+# batch [approve, swap]. `_okx_rpc_request` took a single object only, so every such copy was dropped and the clock started at
+# OKX's later batchBroadcast. The batch now binds the swap (by signed calldata) and its reply entry is read by the swap's id.
+ADDON_VERSION = "2026.12.25-okx-rpc-batch-v10.53"
 RTT_PING_HOST = "rtt-ping.speedex.invalid"
 RTT_PING_PATH = "/rtt-ping"
 RTT_PING_MARKER = "v1"
@@ -2426,17 +2429,21 @@ def _okx_rpc_request(host, path, method, headers, body):
     if host not in OKX_RPC_HOSTS or path != "/":
         return None
     obj = _j(body)
-    if isinstance(obj, list):
+    batch = isinstance(obj, list)
+    if batch:
         # approve + swap as one JSON-RPC batch: the order is its single non-approve send, by the signed calldata
         # (same rule as _okx_batch_broadcast_ids). Anything else in the batch → not an order.
         if not 1 <= len(obj) <= 4:
             return None
-        sends = [(_okx_rpc_send(call), call) for call in obj]
-        if any(raw_tx is None for raw_tx, _ in sends) or len({str(call["id"]) for _, call in sends}) != len(sends):
-            return None
-        calls = [(_evm_signed_tx_call(raw_tx), raw_tx, call) for raw_tx, call in sends]
-        swaps = [(raw_tx, call) for tx, raw_tx, call in calls if tx and tx["selector"] != _ERC20_APPROVE_SELECTOR]
-        if any(tx is None for tx, _, _ in calls) or len(swaps) != 1:
+        swaps = []
+        for call in obj:
+            raw_tx = _okx_rpc_send(call)
+            tx = _evm_signed_tx_call(raw_tx)
+            if tx is None:
+                return None
+            if tx["selector"] != _ERC20_APPROVE_SELECTOR:
+                swaps.append((raw_tx, call))
+        if len(swaps) != 1:
             return None
         raw_tx, obj = swaps[0]
     else:
@@ -2444,6 +2451,8 @@ def _okx_rpc_request(host, path, method, headers, body):
         if raw_tx is None:
             return None
     out = {"chain": OKX_RPC_HOSTS[host], "source": "okx-evm-send", "id": obj["id"]}
+    if batch:
+        out["batch"] = True
     txh = _evm_raw_tx_hash(raw_tx)
     if txh:
         out["reqTxHash"] = txh
@@ -2471,7 +2480,9 @@ def _okx_rpc_response(meta, response):
         tx = _transaction_id_value(body.strip())
         return {"txHash": tx} if tx and not tx.startswith("0x") else {}
     obj = _j(body)
-    if isinstance(obj, list):  # the reply to a batch: only the entry that answers the order's own call
+    if meta.get("batch"):  # only the entry that answers the order's own call; one object = the node refused the whole batch
+        if not isinstance(obj, list):
+            return {"_reject": "not-a-batch-reply"}
         own = [x for x in obj if isinstance(x, dict) and type(x.get("id")) is type(meta["id"]) and x.get("id") == meta["id"]]
         if len(own) != 1:
             return {"_reject": "id-mismatch"}

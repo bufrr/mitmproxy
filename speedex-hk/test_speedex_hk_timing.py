@@ -1505,7 +1505,7 @@ class TestRttPing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["rttPing"], {"host": "rtt-ping.speedex.invalid", "path": "/rtt-ping", "marker": "v1"})
         self.assertEqual(body["diag"]["rttPingServed"], 1)
-        self.assertTrue(body["addonVersion"].endswith("-v10.52"))
+        self.assertTrue(body["addonVersion"].endswith("-v10.53"))
 
     @unittest.skipUnless(_mitmproxy_http(), "mitmproxy not importable offline")
     def test_real_response_shape(self):
@@ -7419,7 +7419,7 @@ class TestHeadPollCadenceWsFallbackV105(unittest.TestCase):
         self.assertIn("subscribe-error:-32601", d["lastErr"]["bsc"])
 
     def test_health_exposes_head_ws_and_version(self):
-        self.assertEqual(A.ADDON_VERSION, "2026.12.25-leg-cap-400-v10.52")
+        self.assertEqual(A.ADDON_VERSION, "2026.12.25-okx-rpc-batch-v10.53")
         src = Path(A.__file__).read_text(encoding="utf-8")
         self.assertIn('"headWs": HEADS.ws_diag_snapshot()', src)
 
@@ -8075,10 +8075,10 @@ class TestExactBroadcastAnchors(unittest.TestCase):
             f = self.rpc_batch(raws, **kw)
             return A._okx_rpc_request(f.request.pretty_host, "/", "POST", f.request.headers, json.dumps(change(json.loads(f.request.get_text()))))
         self.assertEqual(meta([approve, swap], ids=["a", "b"]),
-                         {"chain": "robinhood", "source": "okx-evm-send", "id": "b", "reqTxHash": A._evm_raw_tx_hash(swap)})
+                         {"chain": "robinhood", "source": "okx-evm-send", "id": "b", "batch": True, "reqTxHash": A._evm_raw_tx_hash(swap)})
         self.assertIsNone(meta([approve]), "no swap")
         self.assertIsNone(meta([swap, swap2]), "two swaps")
-        self.assertIsNone(meta([approve, swap], ids=[1, 1]), "ids do not tell the replies apart")
+        self.assertEqual(meta([approve, swap], ids=[1, 1])["reqTxHash"], A._evm_raw_tx_hash(swap), "the signed bytes name the order, not the id")
         self.assertIsNone(meta([approve, "0x02" + "ff" * 40]), "undecodable signed tx")
         self.assertIsNone(meta([approve, swap], lambda b: b + [{"jsonrpc": "2.0", "id": 3, "method": "eth_call", "params": []}]), "another call")
         self.assertIsNone(meta([approve, swap], lambda b: []), "empty")
@@ -8092,6 +8092,8 @@ class TestExactBroadcastAnchors(unittest.TestCase):
         self.assertEqual(reply(None), {"txHash": A._evm_raw_tx_hash(swap)}, "not the approve's hash, whatever the order")
         self.assertEqual(reply([{"jsonrpc": "2.0", "id": 1, "result": "0x" + "9" * 64}]), {"_reject": "id-mismatch"})
         self.assertEqual(reply([]), {"_reject": "id-mismatch"})
+        self.assertEqual(reply([{"jsonrpc": "2.0", "id": 2, "result": "0x" + c * 64} for c in "89"]), {"_reject": "id-mismatch"}, "two replies to one id")
+        self.assertEqual(reply({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batch"}}), {"_reject": "not-a-batch-reply"})
         self.assertEqual(reply([{"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "already known"}}]), {})
 
     def test_delayed_raw_ack_rehomes_success_and_original_head(self):
@@ -12031,7 +12033,7 @@ class TestGmgnTradeHashV1032(unittest.TestCase):
             self.assertNotIn(self.WALLET, dumped, name)
             self.assertNotIn("122142992", dumped, name)
         self.assertEqual(surfaces["health"]["diag"].get("gmgnTradeHashArrivals"), 1)
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-leg-cap-400-v10.52")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-okx-rpc-batch-v10.53")
 
 
 class TestAxiomSolana(unittest.TestCase):
@@ -12543,7 +12545,7 @@ class TestAxiomSolana(unittest.TestCase):
             for s in secrets:
                 self.assertNotIn(s, dumped, (name, s[:24]))
         self.assertIn(sig, json.dumps(surfaces["timelineFull"]), "the public signature is the anchor")
-        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-leg-cap-400-v10.52")
+        self.assertEqual(surfaces["health"]["addonVersion"], "2026.12.25-okx-rpc-batch-v10.53")
         self.assertEqual(surfaces["health"]["diag"].get("axiomUserTxAdopted"), 1)
 
     # ── v10.34: opaque api body prefix ──
